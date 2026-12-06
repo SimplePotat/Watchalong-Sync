@@ -2,7 +2,7 @@
 
 Unified script for youtube/twitch vods, MPV videos and discord replays.
 
-Forked from [Cerlancism/discord-chat-replay](https://github.com/Cerlancism/discord-chat-replay). Lets you rewatch a movie watchalong stream with the YouTube or Twitch VOD, your movie file in MPV, and the live Discord chat all pausing and playing together.
+Forked from [Cerlancism/discord-chat-replay](https://github.com/Cerlancism/discord-chat-replay). Lets you rewatch a movie watchalong stream with the YouTube or Twitch VOD, your movie file in MPV, and the live Discord chat all pausing and playing together. Works on Linux and Windows.
 
 ## What you need
 
@@ -12,22 +12,32 @@ Forked from [Cerlancism/discord-chat-replay](https://github.com/Cerlancism/disco
 
 ## Install
 
-1. **Browser scripts**: Install both scripts in Tampermonkey or Violentmonkey:
-   - `src/script.js` (Discord chat replay)
-   - `sync/watchalong-vod-sync.user.js` (YouTube and Twitch sync)
+Download or clone this repo, then:
 
-2. **MPV script**: Copy `sync/watchalong-sync.lua` into your MPV scripts folder:
-   - Normal Linux MPV: `~/.config/mpv/scripts/`
-   - Flatpak MPV: `~/.var/app/io.mpv.Mpv/config/mpv/scripts/`
+### 1. Run the installer
 
-3. **Run the sync script**: Keep this running in a terminal while you watch:
-   ```bash
-   python3 sync/watchalong_sync.py
-   ```
+- **Windows**: Double-click `install.bat` (or run `.\install.ps1` in PowerShell).
+  - Installs the MPV script to `%APPDATA%\mpv\scripts\` and adds a **Watchalong Sync** launcher to your Start Menu.
+  - Using portable MPV? Run: `.\install.ps1 -MpvScriptsDir "C:\path\to\mpv\portable_config\scripts"`
+- **Linux**: Run:
+  ```bash
+  ./install.sh
+  ```
+  - Automatically detects Flatpak, native, and Snap MPV and puts the script in the right folder, plus installs the `watchalong-sync` command to `~/.local/bin/`.
+
+### 2. Install the browser scripts
+
+Add both scripts to Tampermonkey or Violentmonkey:
+- `src/script.js` (Discord chat replay)
+- `sync/watchalong-vod-sync.user.js` (YouTube and Twitch sync)
+
+*(To uninstall later, run `./install.sh --uninstall` on Linux or `.\install.ps1 -Uninstall` on Windows.)*
 
 ## How to use
 
-1. Start `python3 sync/watchalong_sync.py`.
+1. Start Watchalong Sync:
+   - **Windows**: Open **Watchalong Sync** from the Start Menu (or run `py sync\watchalong_sync.py`).
+   - **Linux**: Run `watchalong-sync` (or `python3 sync/watchalong_sync.py`).
 2. Open your movie in MPV, go to the start, and leave it paused. MPV stays out of sync at first so you can watch the streamer's intro without starting the movie early.
 3. Open the YouTube video or Twitch VOD in your browser, go to where you want to start, and pause it.
 4. Open Discord in your browser, scroll to the matching message, right-click it, and click **Queue Start**.
