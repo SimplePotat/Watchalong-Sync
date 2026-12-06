@@ -8,7 +8,7 @@ Forked from [Cerlancism/discord-chat-replay](https://github.com/Cerlancism/disco
 
 - Python 3
 - Tampermonkey or Violentmonkey in your browser
-- MPV (works with normal Linux MPV and Flatpak MPV)
+- MPV
 
 ## Install
 
