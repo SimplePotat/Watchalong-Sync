@@ -28,6 +28,7 @@ import argparse
 import asyncio
 import base64
 import ctypes
+import functools
 import hashlib
 import json
 import math
@@ -73,9 +74,29 @@ SAFE_TOKEN_RE = re.compile(r"[^a-zA-Z0-9_.-]")
 
 def default_mpv_socket_path() -> str:
     if sys.platform == "win32":
-        return r"\\.\pipe\watchalong-mpv"
+        user = sanitize_token(os.environ.get("USERNAME", ""), fallback="", max_len=32)
+        return rf"\\.\pipe\watchalong-mpv-{user}" if user else r"\\.\pipe\watchalong-mpv"
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return f"/tmp/watchalong-sync-{uid}/mpv.sock"
+
+
+def normalize_windows_pipe_path(path: str) -> str:
+    """Normalize MPV Windows IPC path to local \\\\.\\pipe\\... and reject remote UNC pipes."""
+    raw = str(path or "").strip().replace("/", "\\")
+    if not raw:
+        raise ValueError("Empty Windows named pipe path")
+    lower = raw.lower()
+    if lower.startswith("\\\\.\\pipe\\"):
+        name = raw[9:]
+        if not name:
+            raise ValueError(f"Missing pipe name in {raw}")
+        return "\\\\.\\pipe\\" + name
+    if raw.startswith("\\\\"):
+        raise PermissionError(f"Refusing remote UNC named pipe path: {raw}")
+    name = raw.lstrip("\\")
+    if not name:
+        raise ValueError(f"Invalid pipe path: {raw}")
+    return "\\\\.\\pipe\\" + name
 
 
 def now_hms() -> str:
@@ -83,7 +104,13 @@ def now_hms() -> str:
 
 
 def log(msg: str) -> None:
-    print(f"[{now_hms()}] [WatchalongSync] {msg}", flush=True)
+    line = f"[{now_hms()}] [WatchalongSync] {msg}"
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = line.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, flush=True)
 
 
 def sanitize_token(value: Any, fallback: str = "unknown", max_len: int = 32) -> str:
@@ -311,14 +338,16 @@ _WIN_GENERIC_READ = 0x80000000
 _WIN_GENERIC_WRITE = 0x40000000
 _WIN_OPEN_EXISTING = 3
 _WIN_FILE_FLAG_OVERLAPPED = 0x40000000
+_WIN_SECURITY_SQOS_PRESENT = 0x00100000
+_WIN_SECURITY_ANONYMOUS = 0x00000000
+_WIN_FILE_TYPE_PIPE = 3
 _WIN_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _WIN_ERROR_FILE_NOT_FOUND = 2
-_WIN_ERROR_BROKEN_PIPE = 109
+_WIN_ERROR_ACCESS_DENIED = 5
 _WIN_ERROR_PIPE_BUSY = 231
 _WIN_ERROR_PIPE_NOT_CONNECTED = 233
 _WIN_ERROR_IO_PENDING = 997
 _WIN_WAIT_OBJECT_0 = 0
-_WIN_WAIT_TIMEOUT = 0x00000102
 _WIN_INFINITE = 0xFFFFFFFF
 _MAX_MPV_LINE_BYTES = 1024 * 1024
 
@@ -333,6 +362,7 @@ class _WinOverlapped(ctypes.Structure):
     ]
 
 
+@functools.lru_cache(maxsize=1)
 def _load_win_kernel32() -> Any:
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     HANDLE = ctypes.c_void_p
@@ -341,6 +371,10 @@ def _load_win_kernel32() -> Any:
 
     k32.CreateFileW.argtypes = [ctypes.c_wchar_p, DWORD, DWORD, ctypes.c_void_p, DWORD, DWORD, HANDLE]
     k32.CreateFileW.restype = HANDLE
+    k32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, DWORD]
+    k32.WaitNamedPipeW.restype = BOOL
+    k32.GetFileType.argtypes = [HANDLE]
+    k32.GetFileType.restype = DWORD
     k32.CreateEventW.argtypes = [ctypes.c_void_p, BOOL, BOOL, ctypes.c_wchar_p]
     k32.CreateEventW.restype = HANDLE
     k32.SetEvent.argtypes = [HANDLE]
@@ -385,10 +419,18 @@ class WinNamedPipeMpvConnection:
 
         self._buf = bytearray()
         self._write_lock = asyncio.Lock()
+        self._read_io_lock = threading.Lock()
+        self._write_io_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._closed = False
         self._handles_closed = False
         self._active_ops = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @classmethod
     def connect(
@@ -397,24 +439,49 @@ class WinNamedPipeMpvConnection:
         k32: Any = None,
         get_last_error_fn: Any = None,
     ) -> "WinNamedPipeMpvConnection":
+        norm_path = normalize_windows_pipe_path(pipe_path)
         api = k32 or _load_win_kernel32()
         err_fn = get_last_error_fn or ctypes.get_last_error
+        flags = _WIN_FILE_FLAG_OVERLAPPED | _WIN_SECURITY_SQOS_PRESENT | _WIN_SECURITY_ANONYMOUS
+
         handle = api.CreateFileW(
-            pipe_path,
+            norm_path,
             _WIN_GENERIC_READ | _WIN_GENERIC_WRITE,
             0,
             None,
             _WIN_OPEN_EXISTING,
-            _WIN_FILE_FLAG_OVERLAPPED,
+            flags,
             None,
         )
+        if (not handle or handle == _WIN_INVALID_HANDLE_VALUE) and err_fn() == _WIN_ERROR_PIPE_BUSY:
+            if api.WaitNamedPipeW(norm_path, 500):
+                handle = api.CreateFileW(
+                    norm_path,
+                    _WIN_GENERIC_READ | _WIN_GENERIC_WRITE,
+                    0,
+                    None,
+                    _WIN_OPEN_EXISTING,
+                    flags,
+                    None,
+                )
+
         if not handle or handle == _WIN_INVALID_HANDLE_VALUE:
             err = err_fn()
             if err == _WIN_ERROR_FILE_NOT_FOUND:
-                raise FileNotFoundError(f"MPV named pipe not found: {pipe_path}")
+                raise FileNotFoundError(f"MPV named pipe not found: {norm_path}")
+            if err == _WIN_ERROR_ACCESS_DENIED:
+                raise PermissionError(
+                    f"Access denied opening MPV named pipe {norm_path} "
+                    "(Win32 error 5; check if MPV is running as Administrator or another user)"
+                )
             if err in (_WIN_ERROR_PIPE_BUSY, _WIN_ERROR_PIPE_NOT_CONNECTED):
-                raise ConnectionRefusedError(f"MPV named pipe busy/unavailable (err={err}): {pipe_path}")
-            raise OSError(f"CreateFileW failed for {pipe_path} (Win32 error {err})")
+                raise ConnectionRefusedError(f"MPV named pipe busy/unavailable (err={err}): {norm_path}")
+            raise OSError(f"CreateFileW failed for {norm_path} (Win32 error {err})")
+
+        if api.GetFileType(handle) != _WIN_FILE_TYPE_PIPE:
+            api.CloseHandle(handle)
+            raise OSError(f"Target path is not a Win32 named pipe: {norm_path}")
+
         return cls(handle, api, get_last_error_fn=err_fn)
 
     def _close_handles_locked(self) -> None:
@@ -442,65 +509,98 @@ class WinNamedPipeMpvConnection:
                 self._close_handles_locked()
 
     def _read_chunk_blocking(self) -> bytes:
-        if not self._enter_io():
-            return b""
-        try:
-            self._k32.ResetEvent(self._read_event)
-            ov = _WinOverlapped()
-            ov.hEvent = self._read_event
-            buf = ctypes.create_string_buffer(4096)
-            nread = ctypes.c_uint32(0)
-
-            ok = self._k32.ReadFile(self._handle, buf, 4096, ctypes.byref(nread), ctypes.byref(ov))
-            if not ok:
-                err = self._get_last_error()
-                if err != _WIN_ERROR_IO_PENDING:
-                    return b""
-                wait_handles = (ctypes.c_void_p * 2)(self._read_event, self._close_event)
-                wait_res = self._k32.WaitForMultipleObjects(2, wait_handles, 0, _WIN_INFINITE)
-                if wait_res != _WIN_WAIT_OBJECT_0:
-                    self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
-                    self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nread), 1)
-                    return b""
-                if not self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nread), 1):
-                    return b""
-            return buf.raw[: nread.value]
-        finally:
-            self._leave_io()
-
-    def _write_all_blocking(self, data: bytes, timeout_ms: int) -> bool:
-        if not self._enter_io():
-            return False
-        try:
-            offset = 0
-            total = len(data)
-            while offset < total:
-                self._k32.ResetEvent(self._write_event)
+        with self._read_io_lock:
+            if not self._enter_io():
+                return b""
+            try:
+                self._k32.ResetEvent(self._read_event)
                 ov = _WinOverlapped()
-                ov.hEvent = self._write_event
-                chunk = data[offset:]
-                cbuf = ctypes.create_string_buffer(chunk, len(chunk))
-                nwritten = ctypes.c_uint32(0)
+                ov.hEvent = self._read_event
+                buf = ctypes.create_string_buffer(4096)
+                nread = ctypes.c_uint32(0)
 
-                ok = self._k32.WriteFile(self._handle, cbuf, len(chunk), ctypes.byref(nwritten), ctypes.byref(ov))
-                if not ok:
+                ok = self._k32.ReadFile(self._handle, buf, 4096, None, ctypes.byref(ov))
+                if ok:
+                    if not self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nread), 0):
+                        return b""
+                else:
                     err = self._get_last_error()
                     if err != _WIN_ERROR_IO_PENDING:
-                        return False
-                    wait_handles = (ctypes.c_void_p * 2)(self._write_event, self._close_event)
-                    wait_res = self._k32.WaitForMultipleObjects(2, wait_handles, 0, timeout_ms)
+                        return b""
+                    wait_handles = (ctypes.c_void_p * 2)(self._read_event, self._close_event)
+                    wait_res = self._k32.WaitForMultipleObjects(2, wait_handles, 0, _WIN_INFINITE)
                     if wait_res != _WIN_WAIT_OBJECT_0:
                         self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
-                        self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nwritten), 1)
+                        self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nread), 1)
+                        return b""
+                    if not self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nread), 1):
+                        return b""
+                return buf.raw[: nread.value]
+            finally:
+                self._leave_io()
+
+    def _write_all_blocking(self, data: bytes, timeout_ms: int) -> bool:
+        with self._write_io_lock:
+            if not self._enter_io():
+                return False
+            partial_failure = False
+            try:
+                offset = 0
+                total = len(data)
+                deadline = time.monotonic() + (timeout_ms / 1000.0)
+                while offset < total:
+                    if self._closed:
+                        partial_failure = offset > 0
                         return False
-                    if not self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nwritten), 1):
+                    rem_ms = int((deadline - time.monotonic()) * 1000)
+                    if rem_ms <= 0:
+                        partial_failure = offset > 0
                         return False
-                if nwritten.value == 0:
-                    return False
-                offset += nwritten.value
-            return True
-        finally:
-            self._leave_io()
+
+                    self._k32.ResetEvent(self._write_event)
+                    ov = _WinOverlapped()
+                    ov.hEvent = self._write_event
+                    chunk = data[offset:]
+                    cbuf = ctypes.create_string_buffer(chunk, len(chunk))
+                    nwritten = ctypes.c_uint32(0)
+
+                    ok = self._k32.WriteFile(self._handle, cbuf, len(chunk), None, ctypes.byref(ov))
+                    if ok:
+                        if not self._k32.GetOverlappedResult(self._handle, ctypes.byref(ov), ctypes.byref(nwritten), 0):
+                            partial_failure = offset > 0
+                            return False
+                    else:
+                        err = self._get_last_error()
+                        if err != _WIN_ERROR_IO_PENDING:
+                            partial_failure = offset > 0
+                            return False
+                        wait_handles = (ctypes.c_void_p * 2)(self._write_event, self._close_event)
+                        wait_res = self._k32.WaitForMultipleObjects(2, wait_handles, 0, rem_ms)
+                        if wait_res != _WIN_WAIT_OBJECT_0:
+                            self._k32.CancelIoEx(self._handle, ctypes.byref(ov))
+                            completed = self._k32.GetOverlappedResult(
+                                self._handle, ctypes.byref(ov), ctypes.byref(nwritten), 1
+                            )
+                            if not (completed and nwritten.value > 0 and not self._closed):
+                                partial_failure = offset > 0
+                                return False
+                        else:
+                            if not self._k32.GetOverlappedResult(
+                                self._handle, ctypes.byref(ov), ctypes.byref(nwritten), 1
+                            ):
+                                partial_failure = offset > 0
+                                return False
+
+                    if nwritten.value == 0:
+                        partial_failure = offset > 0
+                        return False
+                    offset += nwritten.value
+                return True
+            finally:
+                self._leave_io()
+                if partial_failure:
+                    # Avoid leaving a truncated JSON line on the pipe
+                    self.close()
 
     async def readline(self) -> bytes:
         while True:
@@ -602,7 +702,21 @@ class MpvIpcClient:
 
     async def _connect_transport(self) -> Any:
         if sys.platform == "win32":
-            return await asyncio.to_thread(WinNamedPipeMpvConnection.connect, self.socket_path)
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(None, WinNamedPipeMpvConnection.connect, self.socket_path)
+            try:
+                return await fut
+            except BaseException:
+                def _cleanup_orphaned(done_fut: asyncio.Future[Any]) -> None:
+                    try:
+                        conn = done_fut.result()
+                        if conn is not None:
+                            conn.close()
+                    except Exception:
+                        pass
+
+                fut.add_done_callback(_cleanup_orphaned)
+                raise
         verify_unix_socket_security(self.socket_path)
         reader, writer = await asyncio.open_unix_connection(self.socket_path)
         verify_peer_credentials(writer)
@@ -651,17 +765,21 @@ class MpvIpcClient:
                 await self._sync_lua_user_data()
 
                 mode_note = "SYNCED (auto-join)" if self.enrolled else "STANDBY (press Alt+p in MPV to play & join sync)"
-                log(f"Connected to MPV IPC ({self.socket_path}) — {mode_note}")
+                log(f"Connected to MPV IPC ({self.socket_path}) - {mode_note}")
                 await self.hub.on_clients_changed()
 
                 await self._read_loop()
             except PermissionError as exc:
                 if not was_waiting_logged:
-                    log(f"Security check rejected MPV socket: {exc}")
+                    log(f"Security/permission check rejected MPV IPC: {exc}")
                     was_waiting_logged = True
-            except (ConnectionRefusedError, FileNotFoundError, OSError):
+            except (ConnectionRefusedError, FileNotFoundError):
                 if not was_waiting_logged:
                     log(f"Waiting for active MPV instance on {self.socket_path}...")
+                    was_waiting_logged = True
+            except OSError as exc:
+                if not was_waiting_logged:
+                    log(f"MPV IPC OS error ({self.socket_path}): {exc}")
                     was_waiting_logged = True
             except asyncio.CancelledError:
                 break
@@ -679,8 +797,8 @@ class MpvIpcClient:
                 if self.conn is not None:
                     try:
                         self.conn.close()
-                        await self.conn.wait_closed()
-                    except Exception:
+                        await asyncio.shield(self.conn.wait_closed())
+                    except BaseException:
                         pass
                 self.conn = None
                 if was_connected and not self._stop_event.is_set() and not self.hub.shutting_down:
@@ -693,26 +811,27 @@ class MpvIpcClient:
                     pass
 
     async def stop(self) -> None:
-        self._stop_event.set()
+        # Send user-data reset commands BEFORE setting _stop_event so _read_loop doesn't close conn mid-flush
         if self.connected and self.conn is not None:
             try:
-                await self._send_cmd(["set_property", "user-data/watchalong-hub-connected", False])
-                await self._send_cmd(["set_property", "user-data/watchalong-enrolled", False])
+                await self._send_cmd(["set_property", "user-data/watchalong-hub-connected", False], timeout=0.4)
+                await self._send_cmd(["set_property", "user-data/watchalong-enrolled", False], timeout=0.4)
             except Exception:
                 pass
+        self._stop_event.set()
         if self.conn is not None:
             try:
                 self.conn.close()
             except Exception:
                 pass
 
-    async def _send_cmd(self, command: list[Any]) -> bool:
+    async def _send_cmd(self, command: list[Any], timeout: float = WS_SEND_TIMEOUT_SEC) -> bool:
         if not self.connected or self.conn is None:
             return False
         self._req_id += 1
         msg = json.dumps({"command": command, "request_id": self._req_id}, separators=(",", ":")) + "\n"
         try:
-            return await self.conn.write_bytes(msg.encode("utf-8"), timeout=WS_SEND_TIMEOUT_SEC)
+            return await self.conn.write_bytes(msg.encode("utf-8"), timeout=timeout)
         except Exception:
             return False
 
@@ -772,9 +891,9 @@ class MpvIpcClient:
 
             force_broadcast = origin == "dashboard"
             if self.hub.sync_enabled or force_broadcast:
-                await self.show_osd_text("Watchalong: Playing & Synced ✓", 1800)
+                await self.show_osd_text("Watchalong: Playing & Synced", 1800)
             else:
-                await self.show_osd_text("Watchalong: Playing (MPV joined — Global Sync is OFF)", 2200)
+                await self.show_osd_text("Watchalong: Playing (MPV joined - Global Sync is OFF)", 2200)
 
             await self.hub.on_clients_changed()
             await self.hub.handle_pause_change(
@@ -796,7 +915,7 @@ class MpvIpcClient:
             msg = f"MPV sync {status} (via {origin})"
             log(msg)
             self.hub._record_log(msg)
-            await self.show_osd_text(f"Watchalong MPV Sync: {'ON ✓' if enrolled else 'OFF (standby)'}", 1800)
+            await self.show_osd_text(f"Watchalong MPV Sync: {'ON' if enrolled else 'OFF (standby)'}", 1800)
             await self.hub.on_clients_changed()
 
     async def notify_sync_enabled(self, enabled: bool) -> None:
@@ -1335,6 +1454,7 @@ class SyncServer:
         self.local_origins = allowed_local_origins(host, port)
         self.valid_hosts = allowed_host_headers(host, port)
         self.server: Optional[asyncio.AbstractServer] = None
+        self._active_writers: set[asyncio.StreamWriter] = set()
 
     async def start(self) -> None:
         self.server = await asyncio.start_server(self.handle_connection, self.host, self.port)
@@ -1344,6 +1464,11 @@ class SyncServer:
         if self.server is None:
             return
         self.server.close()
+        for w in list(self._active_writers):
+            try:
+                w.close()
+            except Exception:
+                pass
         if hasattr(self.server, "close_clients"):
             self.server.close_clients()
         try:
@@ -1411,55 +1536,72 @@ class SyncServer:
         return obj
 
     async def handle_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._active_writers.add(writer)
         try:
-            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
-        except Exception:
-            writer.close()
-            return
+            try:
+                raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
+            except Exception:
+                writer.close()
+                return
 
-        head_text = raw_head.decode("utf-8", errors="replace")
-        lines = head_text.split("\r\n")
-        if not lines or len(lines[0].split(" ")) < 2:
-            writer.close()
-            return
+            head_text = raw_head.decode("utf-8", errors="replace")
+            lines = head_text.split("\r\n")
+            if not lines or len(lines[0].split(" ")) < 2:
+                writer.close()
+                return
 
-        method, raw_target = lines[0].split(" ")[:2]
-        headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
+            method, raw_target = lines[0].split(" ")[:2]
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
 
-        # Host validation (defends against DNS rebinding)
-        host_hdr = headers.get("host", "").lower()
-        if host_hdr and host_hdr not in self.valid_hosts:
-            await self._send_http(writer, "403 Forbidden", b'{"error":"host_not_allowed"}')
-            writer.close()
-            return
+            # Host validation (defends against DNS rebinding)
+            host_hdr = headers.get("host", "").lower()
+            if host_hdr and host_hdr not in self.valid_hosts:
+                await self._send_http(writer, "403 Forbidden", b'{"error":"host_not_allowed"}')
+                writer.close()
+                return
 
-        # Strict Origin validation
-        raw_origin = headers.get("origin")
-        try:
-            validated_origin = validate_origin(raw_origin, self.local_origins)
-        except ValueError:
-            await self._send_http(writer, "403 Forbidden", b'{"error":"origin_not_allowed"}')
-            writer.close()
-            return
+            # Strict Origin validation
+            raw_origin = headers.get("origin")
+            try:
+                validated_origin = validate_origin(raw_origin, self.local_origins)
+            except ValueError:
+                await self._send_http(writer, "403 Forbidden", b'{"error":"origin_not_allowed"}')
+                writer.close()
+                return
 
-        # Reject cross-site page GET/subresource requests when no allowlisted Origin was sent
-        sec_fetch_site = headers.get("sec-fetch-site", "").lower()
-        if sec_fetch_site == "cross-site" and validated_origin is None:
-            await self._send_http(writer, "403 Forbidden", b'{"error":"cross_site_blocked"}')
-            writer.close()
-            return
+            # Reject cross-site page GET/subresource requests when no allowlisted Origin was sent
+            sec_fetch_site = headers.get("sec-fetch-site", "").lower()
+            if sec_fetch_site == "cross-site" and validated_origin is None:
+                await self._send_http(writer, "403 Forbidden", b'{"error":"cross_site_blocked"}')
+                writer.close()
+                return
 
-        parsed = urlparse(raw_target)
-        path = parsed.path
-        query = parse_qs(parsed.query)
+            parsed = urlparse(raw_target)
+            path = parsed.path
+            query = parse_qs(parsed.query)
 
-        if method == "GET" and path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
-            await self._handle_websocket(reader, writer, headers, query)
-            return
+            if method == "GET" and path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
+                await self._handle_websocket(reader, writer, headers, query)
+                return
+
+            await self._handle_http_request(method, path, query, headers, validated_origin, reader, writer)
+        finally:
+            self._active_writers.discard(writer)
+
+    async def _handle_http_request(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        headers: dict[str, str],
+        validated_origin: Optional[str],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
 
         try:
             if method == "OPTIONS":
@@ -1787,7 +1929,7 @@ class SyncServer:
         except WebSocketProtocolError as exc:
             log(f"WebSocket protocol error ({client_id}): {exc.reason}")
             await client.close_gracefully(exc.code)
-        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
             pass
         except Exception as exc:
             log(f"WebSocket error ({client_id}): {exc}")
@@ -1806,6 +1948,13 @@ class SyncServer:
 
 
 async def main_async(args: argparse.Namespace) -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
+
     hub = SyncHub(
         mpv_socket=args.mpv_socket,
         show_osd=not args.no_osd,
@@ -1835,13 +1984,25 @@ async def main_async(args: argparse.Namespace) -> None:
         except NotImplementedError:
             windows_signal_fallback = True
 
+    prev_win_handlers: dict[int, Any] = {}
     if windows_signal_fallback:
-        def _win_sig_handler(_sig: int, _frame: Any) -> None:
-            loop.call_soon_threadsafe(stop_event.set)
-
-        signal.signal(signal.SIGINT, _win_sig_handler)
+        win_sigs = [signal.SIGINT]
         if hasattr(signal, "SIGBREAK"):
-            signal.signal(signal.SIGBREAK, _win_sig_handler)
+            win_sigs.append(signal.SIGBREAK)
+
+        def _win_sig_handler(signum: int, _frame: Any) -> None:
+            # Restore previous handler immediately so a second Ctrl+C forces exit
+            prev = prev_win_handlers.get(signum, signal.SIG_DFL)
+            try:
+                signal.signal(signum, prev)
+            except Exception:
+                pass
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(stop_event.set)
+
+        for s in win_sigs:
+            prev_win_handlers[s] = signal.getsignal(s)
+            signal.signal(s, _win_sig_handler)
 
     log(f"Dashboard: http://{args.host}:{args.port}/ (hubId: {hub.hub_id})")
     log(f"MPV socket: {args.mpv_socket} (auto-join: {args.mpv_auto_join})")
@@ -1849,28 +2010,41 @@ async def main_async(args: argparse.Namespace) -> None:
     log("Press Ctrl+C to stop.")
 
     try:
-        if windows_signal_fallback:
-            while not stop_event.is_set():
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    pass
-        else:
-            await stop_event.wait()
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        pass
+        try:
+            if windows_signal_fallback:
+                while not stop_event.is_set():
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+            else:
+                await stop_event.wait()
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            pass
 
-    log("Shutting down...")
-    await hub.close_all_clients()
-    await hub.mpv.stop()
-    mpv_task.cancel()
-    reaper_task.cancel()
-    await asyncio.gather(mpv_task, reaper_task, return_exceptions=True)
-    await server.stop()
+        log("Shutting down...")
+        await hub.close_all_clients()
+        await hub.mpv.stop()
+        # Let mpv_task finish its own finally/wait_closed briefly before cancelling
+        try:
+            await asyncio.wait_for(asyncio.shield(mpv_task), timeout=0.5)
+        except Exception:
+            mpv_task.cancel()
+        reaper_task.cancel()
+        await asyncio.gather(mpv_task, reaper_task, return_exceptions=True)
+        await server.stop()
+    finally:
+        for s, prev in prev_win_handlers.items():
+            try:
+                signal.signal(s, prev)
+            except Exception:
+                pass
 
 
 def parse_args() -> argparse.Namespace:
     default_sock = default_mpv_socket_path()
+    env_port = os.environ.get("WATCHALONG_SYNC_PORT") or str(DEFAULT_PORT)
+    env_sock = os.environ.get("WATCHALONG_MPV_SOCKET") or default_sock
     parser = argparse.ArgumentParser(
         description="Watchalong Pause Sync Hub (Discord Chat Replay + Twitch VOD + YouTube + MPV)"
     )
@@ -1878,12 +2052,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("WATCHALONG_SYNC_PORT", DEFAULT_PORT)),
+        default=int(env_port),
         help=f"Port (default: {DEFAULT_PORT})",
     )
     parser.add_argument(
         "--mpv-socket",
-        default=os.environ.get("WATCHALONG_MPV_SOCKET", default_sock),
+        default=env_sock,
         help=f"MPV IPC socket path (default: {default_sock})",
     )
     parser.add_argument("--no-osd", action="store_true", help="Disable MPV OSD status messages")

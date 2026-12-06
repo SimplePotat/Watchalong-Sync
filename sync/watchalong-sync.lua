@@ -1,30 +1,38 @@
 -- Watchalong Sync helper script for MPV
 -- Place in:
+--   Windows:     %APPDATA%\mpv\scripts\watchalong-sync.lua
 --   Flatpak MPV: ~/.var/app/io.mpv.Mpv/config/mpv/scripts/watchalong-sync.lua
 --   Native MPV:  ~/.config/mpv/scripts/watchalong-sync.lua
 --
 -- Features:
---   1. Automatically enables MPV's JSON IPC socket in a user-private 0700
---      directory (/tmp/watchalong-sync-<uid>/mpv.sock on Linux/macOS, or
---      \\.\pipe\watchalong-mpv on Windows) if `input-ipc-server` is not already
---      configured in mpv.conf.
+--   1. Automatically enables MPV's JSON IPC endpoint if `input-ipc-server` is
+--      not already configured in mpv.conf:
+--        - Linux/macOS: /tmp/watchalong-sync-<uid>/mpv.sock (0700 user dir)
+--        - Windows:     \\.\pipe\watchalong-mpv-<username>
 --   2. Alt+p (`watchalong_sync/play-and-sync`):
 --      Immediately starts playing MPV AND adds MPV into the synced play/pause
 --      group with Twitch/YouTube VOD and Discord Chat Replay.
---      (Perfect for hitting right on the streamer's "3, 2, 1, PLAY!" countdown!)
 --   3. Alt+s (`watchalong_sync/toggle-sync`):
 --      Detaches or re-attaches MPV from synced play/pause without changing
---      MPV's current pause state (handy for intermissions or post-movie chat).
+--      MPV's current pause state.
 --
--- To remap keys in mpv's input.conf (note: mpv maps hyphens in script names to underscores):
+-- To remap keys in mpv's input.conf (mpv maps hyphens in script names to underscores):
 --   Ctrl+SPACE script-binding watchalong_sync/play-and-sync
 --   Alt+s      script-binding watchalong_sync/toggle-sync
 
 local join_play_seq = 0
 local toggle_seq = 0
+local expected_ipc_path = ""
+local overridden_ipc_path = ""
 
 local function is_windows()
     return package.config:sub(1, 1) == "\\"
+end
+
+local function sanitize_token(val)
+    if not val then return "" end
+    local cleaned = tostring(val):gsub("[^a-zA-Z0-9_.-]", "")
+    return cleaned:sub(1, 32)
 end
 
 local function resolve_socket_path()
@@ -33,6 +41,10 @@ local function resolve_socket_path()
         return env_sock, nil
     end
     if is_windows() then
+        local user = sanitize_token(os.getenv("USERNAME"))
+        if user ~= "" then
+            return "\\\\.\\pipe\\watchalong-mpv-" .. user, nil
+        end
         return "\\\\.\\pipe\\watchalong-mpv", nil
     end
 
@@ -55,13 +67,18 @@ local function resolve_socket_path()
 end
 
 local function ensure_ipc_socket()
+    local sock_path, dir_path = resolve_socket_path()
+    expected_ipc_path = sock_path
+
     local current = mp.get_property("input-ipc-server", "")
     if current ~= nil and current ~= "" then
+        if current ~= sock_path then
+            overridden_ipc_path = current
+        end
         mp.msg.info("Watchalong Sync: using existing input-ipc-server=" .. current)
         return
     end
 
-    local sock_path, dir_path = resolve_socket_path()
     if dir_path then
         mp.command_native({
             name = "subprocess",
@@ -78,10 +95,17 @@ local function ensure_ipc_socket()
     end
 end
 
+local function offline_hint(prefix)
+    if overridden_ipc_path ~= "" then
+        return prefix .. " (sync hub offline; mpv.conf IPC: " .. overridden_ipc_path .. ")"
+    end
+    return prefix .. " (sync hub offline)"
+end
+
 -- Start playing immediately and enroll MPV into synced play/pause
 local function play_and_join_sync()
     if mp.get_property_bool("idle-active", false) then
-        mp.osd_message("Watchalong: Load a video first", 1600)
+        mp.osd_message("Watchalong: Load a video first", 1.6)
         return
     end
 
@@ -90,9 +114,9 @@ local function play_and_join_sync()
     mp.set_property_bool("pause", false)
 
     if mp.get_property_bool("user-data/watchalong-hub-connected", false) then
-        mp.osd_message("Watchalong: Playing & Added to Sync", 1600)
+        mp.osd_message("Watchalong: Playing & Added to Sync", 1.6)
     else
-        mp.osd_message("Watchalong: Playing (sync hub offline)", 1800)
+        mp.osd_message(offline_hint("Watchalong: Playing"), 2.2)
     end
 end
 
@@ -102,16 +126,17 @@ local function toggle_mpv_sync()
     mp.set_property_native("user-data/watchalong-toggle-seq", toggle_seq)
 
     if not mp.get_property_bool("user-data/watchalong-hub-connected", false) then
-        mp.osd_message("Watchalong: Sync hub offline", 1600)
+        mp.osd_message(offline_hint("Watchalong"), 2.2)
     else
-        mp.osd_message("Watchalong: Toggled MPV Sync", 1200)
+        mp.osd_message("Watchalong: Toggled MPV Sync", 1.2)
     end
 end
 
-ensure_ipc_socket()
+-- Initialize user-data BEFORE opening the IPC socket to avoid connect races
 mp.set_property_native("user-data/watchalong-hub-connected", false)
 mp.set_property_native("user-data/watchalong-enrolled", false)
 mp.set_property_native("user-data/watchalong-join-play-seq", 0)
 mp.set_property_native("user-data/watchalong-toggle-seq", 0)
+ensure_ipc_socket()
 mp.add_key_binding("Alt+p", "play-and-sync", play_and_join_sync)
 mp.add_key_binding("Alt+s", "toggle-sync", toggle_mpv_sync)

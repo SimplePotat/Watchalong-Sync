@@ -6,24 +6,25 @@ Forked from [Cerlancism/discord-chat-replay](https://github.com/Cerlancism/disco
 
 ## What you need
 
-- Python 3
+- Python 3.9+
 - Tampermonkey or Violentmonkey in your browser
 - MPV
 
 ## Install
 
-Download or clone this repo, then:
+Download and extract the ZIP (or clone this repo), then:
 
 ### 1. Run the installer
 
-- **Windows**: Double-click `install.bat` (or run `.\install.ps1` in PowerShell).
-  - Installs the MPV script to `%APPDATA%\mpv\scripts\` and adds a **Watchalong Sync** launcher to your Start Menu.
-  - Using portable MPV? Run: `.\install.ps1 -MpvScriptsDir "C:\path\to\mpv\portable_config\scripts"`
+- **Windows**: Double-click `install.bat`.
+  - Installs the MPV script (auto-detecting normal MPV, Scoop, portable MPV in PATH, and mpv.net), puts the launcher in `%LOCALAPPDATA%\WatchalongSync\`, and adds **Watchalong Sync** to your Start Menu.
+  - Using a custom portable MPV folder? Run: `.\install.bat -MpvScriptsDir "C:\path\to\mpv\portable_config\scripts"`
 - **Linux**: Run:
   ```bash
   ./install.sh
   ```
-  - Automatically detects Flatpak, native, and Snap MPV and puts the script in the right folder, plus installs the `watchalong-sync` command to `~/.local/bin/`.
+  - Auto-detects Flatpak and native MPV, installs the MPV script, and puts the `watchalong-sync` command in `~/.local/bin/`.
+  - Using a custom MPV folder? Run: `./install.sh --mpv-dir "/path/to/mpv/scripts"`
 
 ### 2. Install the browser scripts
 
@@ -31,12 +32,12 @@ Add both scripts to Tampermonkey or Violentmonkey:
 - `src/script.js` (Discord chat replay)
 - `sync/watchalong-vod-sync.user.js` (YouTube and Twitch sync)
 
-*(To uninstall later, run `./install.sh --uninstall` on Linux or `.\install.ps1 -Uninstall` on Windows.)*
+*(If you update the repo later with `git pull`, re-run the installer to copy the updated scripts. To uninstall, run `./install.sh --uninstall` on Linux or `.\install.bat -Uninstall` on Windows.)*
 
 ## How to use
 
 1. Start Watchalong Sync:
-   - **Windows**: Open **Watchalong Sync** from the Start Menu (or run `py sync\watchalong_sync.py`).
+   - **Windows**: Open **Watchalong Sync** from the Start Menu (or run `py -3 sync\watchalong_sync.py`).
    - **Linux**: Run `watchalong-sync` (or `python3 sync/watchalong_sync.py`).
 2. Open your movie in MPV, go to the start, and leave it paused. MPV stays out of sync at first so you can watch the streamer's intro without starting the movie early.
 3. Open the YouTube video or Twitch VOD in your browser, go to where you want to start, and pause it.
