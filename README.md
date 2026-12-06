@@ -1,63 +1,52 @@
-# Discord Chat Replay
-Rewind past Discord chat activity in realtime.
+# Watchalong Sync
 
-## Usability Status
-Tampermonkey script on Chromium based browser.
+Unified script for youtube/twitch vods, MPV videos and discord replays.
 
-## Features
-- Chat replay with speed multiplier
-- Split view panel support
+Forked from [Cerlancism/discord-chat-replay](https://github.com/Cerlancism/discord-chat-replay). Lets you rewatch a movie watchalong stream with the YouTube or Twitch VOD, your movie file in MPV, and the live Discord chat all pausing and playing together.
+
+## What you need
+
+- Python 3
+- Tampermonkey or Violentmonkey in your browser
+- MPV (works with normal Linux MPV and Flatpak MPV)
+
+## Install
+
+1. **Browser scripts**: Install both scripts in Tampermonkey or Violentmonkey:
+   - `src/script.js` (Discord chat replay)
+   - `sync/watchalong-vod-sync.user.js` (YouTube and Twitch sync)
+
+2. **MPV script**: Copy `sync/watchalong-sync.lua` into your MPV scripts folder:
+   - Normal Linux MPV: `~/.config/mpv/scripts/`
+   - Flatpak MPV: `~/.var/app/io.mpv.Mpv/config/mpv/scripts/`
+
+3. **Run the sync script**: Keep this running in a terminal while you watch:
+   ```bash
+   python3 sync/watchalong_sync.py
+   ```
 
 ## How to use
-Load as Tampermonkey script.  
 
-Go to the desired channel, clear unreads if exist (scroll to the latest message).   
-**Reload** the Discord WebApp using a message URL near the desired starting point for the replay.  
+1. Start `python3 sync/watchalong_sync.py`.
+2. Open your movie in MPV, go to the start, and leave it paused. MPV stays out of sync at first so you can watch the streamer's intro without starting the movie early.
+3. Open the YouTube video or Twitch VOD in your browser, go to where you want to start, and pause it.
+4. Open Discord in your browser, scroll to the matching message, right-click it, and click **Queue Start**.
+5. Press **Play** on YouTube or Twitch. Discord chat replay will start rolling from your queued message in sync with the VOD.
+6. When the streamer counts down to start the movie, press **Alt+p** in MPV. MPV will start playing and join the synced play/pause group.
 
-In browser console:  
-**Start Replays**
-```js
-chatReplay.startReplays(<Main chat message URL>, <Split panel message URL (Optional)> | undefined, replaySpeed)
+After that, pausing or unpausing in MPV, YouTube/Twitch, or Discord will pause and unpause everything together.
+
+## Controls
+
+- **Discord message right-click -> Queue Start**: Pick where chat replay starts (hold Shift while clicking to start right away without waiting for YouTube/Twitch).
+- **Discord button next to `+`**: Click to pause/resume, Shift+click to stop, right-click for speed and sync options.
+- **YouTube / Twitch sync button** (in the player bar): Click to turn sync on/off, Shift+click or right-click to detach just that tab.
+- **MPV `Alt+p`**: Start playing MPV and add it to play/pause sync.
+- **MPV `Alt+s`**: Remove or re-add MPV from sync without pausing it (useful for intermissions or after the movie ends).
+- **Status page**: Open `http://127.0.0.1:47821` in your browser if you want a simple control panel for everything.
+
+To change the MPV hotkeys, add these lines to your MPV `input.conf` with whatever keys you want:
+```conf
+Alt+p script-binding watchalong_sync/play-and-sync
+Alt+s script-binding watchalong_sync/toggle-sync
 ```
-
-**Stop Replays**
-```js
-chatReplay.stopReplays()
-```
-
-## Demo
-https://user-images.githubusercontent.com/28769707/216288166-a9ef319d-2400-4941-92ec-0eaa3c774be4.mp4
-
-## ChatGPT Documentation
-This script is a Tampermonkey script that modifies the behavior of a web page in a browser. The script adds a `ChatReplayer` class to the page that allows to play chat messages.
-
-It first sets up logging functions for different log levels (_log, log, info, warn, error) that log messages with the tag "[ChatReplay]" and the provided arguments.
-
-Then it defines some utility functions, such as:
-
-`getElementByXpath`: a function that finds the first element that matches the provided XPath.  
-`sleepAsync`: a function that creates a delay.  
-
-After that, it defines some constant XPath selectors to locate elements in the page.  
-
-Finally, the `ChatReplayer` class is defined, with methods that control the playback of chat messages, including:  
-
-- `init`: this method sets up the chat scroller and waits for elements to be ready.
-- `initChatScroller`: this method locates the chat scroller and thread scroller elements.
-- `getChatElement`: this method finds the chat element by link.
-- `getChatTime`: this method gets the time of a chat.
-- `getNextChat`: this method finds the next chat element.
-
-This script appears to be a Tampermonkey user script for Discord. Tampermonkey is a browser extension that allows you to execute JavaScript code on web pages. This script specifically modifies the behavior of Discord in a web browser.
-
-The script starts by creating a series of functions to log different types of messages to the JavaScript console. These functions are tagged loggers and include log(), info(), warn(), and error().
-
-Then, the script defines some utility functions. One function, "getElementByXpath", allows you to get an HTML element from the page using an XPath expression. Another function, "sleepAsync", allows you to pause the execution of the script for a specified number of milliseconds.
-
-After that, the script defines two XPath expressions that are used to locate the chat area in Discord.
-
-The bulk of the script is an implementation of a class called ChatReplayer. The ChatReplayer class is responsible for replaying chat logs in Discord. It has a constructor function that calls the init() function and sets some initial values. The init() function waits until the chat area is loaded on the page and then sets the "loaded" property to true.
-
-The ChatReplayer class also has functions to get information about individual chat messages, such as the time a message was sent, the element that represents a message, and the next message in the chat log.
-
-This script does not actually start the chat replay process, it only provides the infrastructure for it. To actually use this script, you would need to write additional code to interact with the ChatReplayer class and start the replay process.
