@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Discord Chat Replay
 // @namespace    http://tampermonkey.net/
-// @version      0.3.1
+// @version      0.3.2
 // @description  Rewind past Discord Chat activity in realtime with Queue Start in message context menu, Pause/Resume next to '+', and Watchalong Sync (YouTube, Twitch VOD, MPV).
 // @author       Cerlancism (adapted)
 // @match        https://discord.com/*
@@ -27,12 +27,16 @@
     const SYNC_PORT = 47821;
     const SYNC_WS_URL = `ws://${SYNC_HOST}:${SYNC_PORT}/ws?client=discord`;
     const SYNC_HTTP_BASE = `http://${SYNC_HOST}:${SYNC_PORT}`;
+    const HARD_JUMP_STORAGE_KEY = 'dcr_pending_hard_jump_v1';
+    const HARD_JUMP_GUARD_KEY = 'dcr_last_hard_jump_v1';
+    const HARD_JUMP_TTL_MS = 45000;
+    const HARD_JUMP_COOLDOWN_MS = 30000;
 
     // Legacy fallback XPaths kept only if semantic DOM queries ever fail
     const MainChatXpath = `//*[@id="app-mount"]/div[2]/div[1]/div[1]/div/div[2]/div/div/div/div/div[3]/div[3]/main/div[1]/div[1]`;
     const SplitChatXpath = `//*[@id="app-mount"]/div[2]/div[1]/div[1]/div/div[2]/div/div/div/div/div[5]/div[3]/div[2]/section/div[1]/div`;
 
-    info("Loaded Script v0.3.1");
+    info("Loaded Script v0.3.2");
 
     function isDiscordChatRoute()
     {
@@ -404,6 +408,8 @@
             this.syncEnabled = true;
             this.mpvConnected = false;
             this.mpvEnrolled = false;
+            this.lastHubPaused = null;
+            this.lastHubUpdatedAtMs = null;
             this.clients = { discord: 0, twitch: 0, youtube: 0, mpv: 0 };
 
             this.ws = null;
@@ -474,6 +480,8 @@
             this.transport = 'none';
             this.mpvConnected = false;
             this.mpvEnrolled = false;
+            this.lastHubPaused = null;
+            this.lastHubUpdatedAtMs = null;
             this.clients = { discord: 0, twitch: 0, youtube: 0, mpv: 0 };
             this.hubId = null;
             this.lastSeq = 0;
@@ -701,6 +709,8 @@
                 this.syncEnabled = state.syncEnabled !== false;
                 this.mpvConnected = Boolean(state.mpvConnected);
                 this.mpvEnrolled = Boolean(state.mpvEnrolled);
+                this.lastHubPaused = typeof state.paused === 'boolean' ? state.paused : null;
+                this.lastHubUpdatedAtMs = typeof state.updatedAt === 'number' ? state.updatedAt * 1000 : null;
                 this.clients = state.clients || this.clients;
                 info("Connected to Watchalong Sync hub via HTTP long-poll fallback");
                 this.emitChange();
@@ -815,6 +825,15 @@
 
             const metaChanged = this._applyMetaSnapshot(msg);
 
+            if (typeof msg.paused === 'boolean')
+            {
+                this.lastHubPaused = msg.paused;
+            }
+            if (typeof msg.updatedAt === 'number' && Number.isFinite(msg.updatedAt))
+            {
+                this.lastHubUpdatedAtMs = msg.updatedAt * 1000;
+            }
+
             const actionSeq = typeof msg.actionSeq === 'number' ? msg.actionSeq : 0;
             if (msg.apply && !isWelcome)
             {
@@ -831,7 +850,11 @@
                     (this.syncEnabled || Boolean(msg.forced) || msg.origin === 'dashboard')
                 )
                 {
-                    if (msg.paused)
+                    if (this.replayer.pendingHardJump)
+                    {
+                        this.replayer.onSyncEventDuringHardJump(msg.paused, msg.origin);
+                    }
+                    else if (msg.paused)
                     {
                         this.replayer.pause({ fromSync: true, origin: msg.origin });
                     }
@@ -997,10 +1020,39 @@
         return { mainScroller, threadScroller };
     }
 
-    function extractChannelIdFromMessageId(msgId)
+    function parseMessageElementId(msgId)
     {
         const match = String(msgId || '').match(/^chat-messages-(\d+)-(\d+)$/);
-        return match ? match[1] : null;
+        if (!match) return null;
+        try
+        {
+            return {
+                channelId: match[1],
+                messageId: match[2],
+                snowflake: BigInt(match[2]),
+            };
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    function extractChannelIdFromMessageId(msgId)
+    {
+        const parsed = parseMessageElementId(msgId);
+        return parsed ? parsed.channelId : null;
+    }
+
+    function parseDiscordChannelPath(pathname)
+    {
+        const match = String(pathname || '').match(/^\/channels\/(@me|\d+)\/(\d+)(?:\/(\d+))?(?:\/|$)/);
+        if (!match) return null;
+        return {
+            guildId: match[1],
+            channelId: match[2],
+            messageId: match[3] || null,
+        };
     }
 
     function timestampFromMessageElement(element)
@@ -1016,13 +1068,12 @@
                 if (!Number.isNaN(d.getTime())) return d;
             }
         }
-        const id = element.id || '';
-        const match = id.match(/^chat-messages-\d+-(\d+)$/);
-        if (match)
+        const parsed = parseMessageElementId(element.id);
+        if (parsed)
         {
             try
             {
-                const ms = Number((BigInt(match[1]) >> 22n) + DISCORD_EPOCH);
+                const ms = Number((parsed.snowflake >> 22n) + DISCORD_EPOCH);
                 return new Date(ms);
             }
             catch { /* ignore */ }
@@ -1033,6 +1084,75 @@
     function isMessageLi(el)
     {
         return Boolean(el && el.tagName === 'LI' && typeof el.id === 'string' && el.id.startsWith('chat-messages-'));
+    }
+
+    function isMessageInChatList(el)
+    {
+        if (!isMessageLi(el)) return false;
+        if (el.closest('ol[data-list-id="chat-messages"]')) return true;
+        return !document.querySelector('ol[data-list-id="chat-messages"]');
+    }
+
+    function findMessageInChatList(msgId, preferredScroller = null)
+    {
+        if (!msgId) return null;
+        const safeId = String(msgId).replace(/"/g, '\\"');
+        if (preferredScroller && preferredScroller.isConnected)
+        {
+            const scoped = preferredScroller.querySelector(`li[id="${safeId}"]`);
+            if (isMessageInChatList(scoped)) return scoped;
+        }
+        const byId = document.getElementById(msgId);
+        if (isMessageInChatList(byId)) return byId;
+        return null;
+    }
+
+    function getChannelMessagesInScroller(channelId, scroller = null)
+    {
+        if (!channelId) return [];
+        const chatListSelector = `ol[data-list-id="chat-messages"] li[id^="chat-messages-${channelId}-"]`;
+        const fallbackSelector = `li[id^="chat-messages-${channelId}-"]`;
+        const root = (scroller && scroller.isConnected) ? scroller : document;
+
+        let nodes = Array.from(root.querySelectorAll(chatListSelector));
+        if (nodes.length === 0 && root !== document)
+        {
+            nodes = Array.from(document.querySelectorAll(chatListSelector));
+        }
+        if (nodes.length === 0 && !document.querySelector('ol[data-list-id="chat-messages"]'))
+        {
+            nodes = Array.from(root.querySelectorAll(fallbackSelector));
+            if (nodes.length === 0 && root !== document)
+            {
+                nodes = Array.from(document.querySelectorAll(fallbackSelector));
+            }
+        }
+        return nodes.filter(isMessageLi);
+    }
+
+    function getRenderedSnowflakeBounds(messages)
+    {
+        let first = null;
+        let last = null;
+        for (let i = 0; i < messages.length; i += 1)
+        {
+            const parsed = parseMessageElementId(messages[i].id);
+            if (parsed)
+            {
+                first = parsed.snowflake;
+                break;
+            }
+        }
+        for (let i = messages.length - 1; i >= 0; i -= 1)
+        {
+            const parsed = parseMessageElementId(messages[i].id);
+            if (parsed)
+            {
+                last = parsed.snowflake;
+                break;
+            }
+        }
+        return (first !== null && last !== null) ? { first, last } : null;
     }
     //#endregion
 
@@ -1062,11 +1182,148 @@
 
             this.rafId = null;
             this.bgIntervalId = null;
+            this.paneRestoreGen = { chat: 0, thread: 0 };
+            this.restoringPanes = new Set();
+            this.pendingVisibilityRestore = new Set();
+            this.lastManualScrollInputAt = 0;
+            this._cachedJumpToMessage = undefined;
+            this.pendingHardJump = this._consumePendingHardJump();
             this.stateListeners = new Set();
 
             log("Created ChatReplayer");
+            this._setupScrollAndVisibilityListeners();
             this.sync = new WatchalongSyncClient(this);
             this.init();
+        }
+
+        _consumePendingHardJump()
+        {
+            try
+            {
+                if (typeof sessionStorage === 'undefined') return null;
+                const raw = sessionStorage.getItem(HARD_JUMP_STORAGE_KEY);
+                if (!raw) return null;
+                sessionStorage.removeItem(HARD_JUMP_STORAGE_KEY);
+                const data = JSON.parse(raw);
+                if (
+                    !data ||
+                    typeof data !== 'object' ||
+                    typeof data.targetChatId !== 'string' ||
+                    typeof data.channelId !== 'string' ||
+                    typeof data.chatTimeStart !== 'number' ||
+                    typeof data.elapsedReplayMs !== 'number' ||
+                    typeof data.savedAtMs !== 'number'
+                )
+                {
+                    return null;
+                }
+                const ageMs = Date.now() - data.savedAtMs;
+                if (ageMs < 0 || ageMs > HARD_JUMP_TTL_MS)
+                {
+                    return null;
+                }
+                if (!this._isOnChannelRoute(data.channelId))
+                {
+                    return null;
+                }
+                return {
+                    ...data,
+                    pausedDuringReload: false,
+                    resumedDuringReload: false,
+                    pausedAtMs: null,
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        onSyncEventDuringHardJump(paused, origin)
+        {
+            const pending = this.pendingHardJump;
+            if (!pending) return;
+            if (paused)
+            {
+                pending.pausedDuringReload = true;
+                pending.resumedDuringReload = false;
+                pending.pausedAtMs = Date.now();
+                log("Queued pause during hard-link reload", origin ? `(from ${origin})` : '');
+            }
+            else
+            {
+                pending.pausedDuringReload = false;
+                pending.resumedDuringReload = true;
+                pending.pausedAtMs = null;
+                log("Queued resume during hard-link reload", origin ? `(from ${origin})` : '');
+            }
+        }
+
+        _isTargetInsideChatScroller(target)
+        {
+            if (!(target instanceof Node)) return false;
+            if (target instanceof Element && (target.closest('#dcr-chatbar-controls') || target.closest('.dcr-popover')))
+            {
+                return false;
+            }
+            if (this.chatScroller && this.chatScroller.isConnected && this.chatScroller.contains(target))
+            {
+                return true;
+            }
+            if (this.threadScroller && this.threadScroller.isConnected && this.threadScroller.contains(target))
+            {
+                return true;
+            }
+            if (target instanceof Element && target.closest('ol[data-list-id="chat-messages"]'))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        _setupScrollAndVisibilityListeners()
+        {
+            const markManualScroll = (e) =>
+            {
+                if (this._isTargetInsideChatScroller(e.target))
+                {
+                    this.lastManualScrollInputAt = performance.now();
+                }
+            };
+
+            document.addEventListener('wheel', markManualScroll, { capture: true, passive: true });
+            document.addEventListener('touchstart', markManualScroll, { capture: true, passive: true });
+            document.addEventListener('pointerdown', markManualScroll, { capture: true, passive: true });
+            document.addEventListener('keydown', (e) =>
+            {
+                if (
+                    e.key === 'PageUp' ||
+                    e.key === 'PageDown' ||
+                    e.key === 'Home' ||
+                    e.key === 'End' ||
+                    e.key === 'ArrowUp' ||
+                    e.key === 'ArrowDown'
+                )
+                {
+                    if (this._isTargetInsideChatScroller(e.target) || this._isTargetInsideChatScroller(document.activeElement))
+                    {
+                        this.lastManualScrollInputAt = performance.now();
+                    }
+                }
+            }, true);
+
+            document.addEventListener('visibilitychange', () =>
+            {
+                if (!document.hidden && this.state === 'playing' && this.pendingVisibilityRestore.size > 0)
+                {
+                    const panes = Array.from(this.pendingVisibilityRestore);
+                    this.pendingVisibilityRestore.clear();
+                    for (const pane of panes)
+                    {
+                        this._restorePaneToMessage(pane);
+                    }
+                }
+            });
         }
 
         onStateChange(cb)
@@ -1110,15 +1367,175 @@
                 return;
             }
             this.sync.start();
-            for (let i = 0; i < 30; i += 1)
+
+            if (this.pendingHardJump)
+            {
+                const payload = this.pendingHardJump;
+                this._completePendingHardJump(payload).catch((err) =>
+                {
+                    warn("Error completing hard-link jump restore:", err);
+                }).finally(() =>
+                {
+                    if (this.pendingHardJump === payload)
+                    {
+                        this.pendingHardJump = null;
+                    }
+                });
+            }
+
+            const pollDelay = this.pendingHardJump ? 150 : 1000;
+            const maxAttempts = this.pendingHardJump ? 120 : 30;
+            for (let i = 0; i < maxAttempts; i += 1)
             {
                 if (this.initChatScroller())
                 {
                     log("Initialised");
                     return;
                 }
-                await sleepAsync(1000);
+                await sleepAsync(pollDelay);
             }
+        }
+
+        async _completePendingHardJump(payload)
+        {
+            const deadline = Date.now() + 15000;
+            let checks = 0;
+            let targetEl = null;
+            let bracketedSince = null;
+
+            while (
+                this.pendingHardJump === payload &&
+                this.state === 'idle' &&
+                this._isOnChannelRoute(payload.channelId) &&
+                (checks < 3 || Date.now() < deadline)
+            )
+            {
+                checks += 1;
+                const scroller = this._resolvePaneScroller('chat');
+                const exact = findMessageInChatList(payload.targetChatId, scroller);
+                if (isMessageLi(exact))
+                {
+                    targetEl = exact;
+                    break;
+                }
+
+                const bracketed = this._reanchorInChannel(payload.channelId, payload.targetChatId, scroller);
+                if (isMessageLi(bracketed))
+                {
+                    if (bracketedSince === null)
+                    {
+                        bracketedSince = Date.now();
+                    }
+                    else if (Date.now() - bracketedSince >= 1200)
+                    {
+                        targetEl = bracketed;
+                        break;
+                    }
+                }
+                else
+                {
+                    bracketedSince = null;
+                }
+
+                await sleepAsync(100);
+            }
+
+            if (
+                this.pendingHardJump !== payload ||
+                this.state !== 'idle' ||
+                !isMessageLi(targetEl) ||
+                !targetEl.isConnected
+            )
+            {
+                return;
+            }
+
+            const scroller = findScrollerForElement(targetEl) || this._resolvePaneScroller('chat');
+            if (!scroller || !scroller.isConnected) return;
+
+            this.replaySpeed = typeof payload.replaySpeed === 'number' && payload.replaySpeed > 0
+                ? payload.replaySpeed
+                : this.replaySpeed;
+            this.chatScroller = scroller;
+            this.currentChatElement = targetEl;
+            this.currentChatId = targetEl.id;
+            this.currentChatChannelId = payload.channelId;
+            this.lastStartedChatId = targetEl.id;
+            this.chatTimeStart = payload.chatTimeStart;
+
+            this._alignToMessage(scroller, targetEl, { preferInstant: true });
+
+            // Wait briefly for Discord's initial jump-to-message centering to settle, then re-align
+            const settleStartedAt = performance.now();
+            await sleepAsync(200);
+            if (
+                this.pendingHardJump !== payload ||
+                this.state !== 'idle' ||
+                !this._isOnChannelRoute(payload.channelId)
+            )
+            {
+                return;
+            }
+
+            if (this.lastManualScrollInputAt < settleStartedAt)
+            {
+                const freshEl = findMessageInChatList(targetEl.id, scroller) || (targetEl.isConnected ? targetEl : null);
+                const freshScroller = freshEl ? (findScrollerForElement(freshEl) || this._resolvePaneScroller('chat')) : scroller;
+                if (isMessageLi(freshEl) && freshScroller && freshScroller.isConnected)
+                {
+                    this.currentChatElement = freshEl;
+                    this.currentChatId = freshEl.id;
+                    this.chatScroller = freshScroller;
+                    this._alignToMessage(freshScroller, freshEl, { preferInstant: true });
+                }
+            }
+
+            const stayPaused = Boolean(
+                payload.pausedDuringReload ||
+                (this.sync.connected && this.sync.lastHubPaused === true && !payload.resumedDuringReload)
+            );
+
+            let endMs = Date.now();
+            if (stayPaused)
+            {
+                if (typeof payload.pausedAtMs === 'number')
+                {
+                    endMs = payload.pausedAtMs;
+                }
+                else if (typeof this.sync.lastHubUpdatedAtMs === 'number')
+                {
+                    endMs = Math.max(payload.savedAtMs, Math.min(Date.now(), this.sync.lastHubUpdatedAtMs));
+                }
+            }
+
+            const reloadDeltaMs = Math.min(HARD_JUMP_TTL_MS, Math.max(0, endMs - payload.savedAtMs)) * this.replaySpeed;
+            this.elapsedReplayMs = payload.elapsedReplayMs + reloadDeltaMs;
+            this.chatTimeCurrent = new Date(this.chatTimeStart + this.elapsedReplayMs);
+            this.pendingHardJump = null;
+
+            if (stayPaused)
+            {
+                this.state = 'paused';
+                this.lastTickPerfMs = null;
+                log("Restored paused message after hard-link reload (staying paused)", targetEl.id);
+                showToast("Returned to paused message (paused)", 2200);
+                this._emitState();
+                return;
+            }
+
+            const gen = (this.paneRestoreGen.chat || 0) + 1;
+            this.paneRestoreGen.chat = gen;
+            this.state = 'playing';
+            this.lastTickPerfMs = performance.now();
+            this._startTimers();
+            this.chatUpdateRoutine();
+            if (this.currentChatId)
+            {
+                this._settleAlignmentOnce('chat', gen, this.currentChatId, 250);
+            }
+            log("Restored paused message after hard-link reload — replay resumed", targetEl.id);
+            showToast("Returned to paused message — replay resumed", 2200);
+            this._emitState();
         }
 
         initChatScroller()
@@ -1198,6 +1615,22 @@
             return element;
         }
 
+        _getScrollDeltaToChat(scroller, element)
+        {
+            if (!scroller || !element || !scroller.isConnected || !element.isConnected)
+            {
+                return null;
+            }
+            const scrollerRect = scroller.getBoundingClientRect();
+            const elRect = element.getBoundingClientRect();
+            if (scrollerRect.height <= 0 || elRect.height <= 0)
+            {
+                return null;
+            }
+            const targetBottom = scrollerRect.bottom - 30;
+            return elRect.bottom - targetBottom;
+        }
+
         scrollToChat(scroller, element, behavior = 'smooth')
         {
             if (!scroller || !element) return 0;
@@ -1214,6 +1647,781 @@
                 scroller.scrollBy({ behavior: 'smooth', top: y });
             }
             return y;
+        }
+
+        _alignToMessage(scroller, element, { preferInstant = false } = {})
+        {
+            const delta = this._getScrollDeltaToChat(scroller, element);
+            if (delta === null) return null;
+            if (Math.abs(delta) <= 2) return 0;
+            const maxSmoothDistance = Math.max(scroller.clientHeight * 1.5, 900);
+            const behavior = (preferInstant || document.hidden || Math.abs(delta) > maxSmoothDistance)
+                ? 'instant'
+                : 'smooth';
+            this.scrollToChat(scroller, element, behavior);
+            return delta;
+        }
+
+        _isOnChannelRoute(channelId)
+        {
+            if (!channelId) return false;
+            const win = pageWindow || window;
+            const pathname = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
+            const route = parseDiscordChannelPath(pathname);
+            if (route)
+            {
+                return route.channelId === String(channelId);
+            }
+            return pathname.includes(`/${channelId}`);
+        }
+
+        _getPaneState(pane)
+        {
+            if (pane === 'thread')
+            {
+                return {
+                    id: this.currentThreadId,
+                    element: this.currentThreadElement,
+                    channelId: this.currentThreadChannelId,
+                    scroller: this.threadScroller,
+                    setElement: (el, scroller) =>
+                    {
+                        this.currentThreadElement = el;
+                        this.currentThreadId = el.id;
+                        if (scroller) this.threadScroller = scroller;
+                    },
+                };
+            }
+            return {
+                id: this.currentChatId,
+                element: this.currentChatElement,
+                channelId: this.currentChatChannelId,
+                scroller: this.chatScroller,
+                setElement: (el, scroller) =>
+                {
+                    this.currentChatElement = el;
+                    this.currentChatId = el.id;
+                    this.lastStartedChatId = el.id;
+                    if (scroller) this.chatScroller = scroller;
+                },
+            };
+        }
+
+        _resolvePaneScroller(pane)
+        {
+            const cfg = this._getPaneState(pane);
+            if (cfg.scroller && cfg.scroller.isConnected)
+            {
+                return cfg.scroller;
+            }
+            const { mainScroller, threadScroller } = findChatScrollers();
+            const found = pane === 'thread' ? threadScroller : mainScroller;
+            if (found && found.isConnected)
+            {
+                if (pane === 'thread') this.threadScroller = found;
+                else this.chatScroller = found;
+                return found;
+            }
+            return null;
+        }
+
+        _cancelPaneRestore(pane)
+        {
+            this.paneRestoreGen[pane] = (this.paneRestoreGen[pane] || 0) + 1;
+            this.restoringPanes.delete(pane);
+            this.pendingVisibilityRestore.delete(pane);
+        }
+
+        _cancelAllRestores()
+        {
+            this._cancelPaneRestore('chat');
+            this._cancelPaneRestore('thread');
+        }
+
+        _isRestoreActive(pane, gen)
+        {
+            if (this.state !== 'playing' || this.paneRestoreGen[pane] !== gen)
+            {
+                return false;
+            }
+            if (pane === 'chat' && this.currentChatChannelId && !this._isOnChannelRoute(this.currentChatChannelId))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        _restorePausedPosition()
+        {
+            if (this.currentChatId || this.currentChatElement)
+            {
+                this._restorePaneToMessage('chat');
+            }
+            if (this.currentThreadId || this.currentThreadElement)
+            {
+                this._restorePaneToMessage('thread');
+            }
+        }
+
+        _restorePaneToMessage(pane)
+        {
+            const cfg = this._getPaneState(pane);
+            const targetId = cfg.id || (cfg.element ? cfg.element.id : null);
+            const channelId = cfg.channelId || extractChannelIdFromMessageId(targetId);
+            if (!targetId) return;
+
+            // If user switched to a different channel while paused, let chatUpdateRoutine pause cleanly
+            if (pane === 'chat' && channelId && !this._isOnChannelRoute(channelId))
+            {
+                return;
+            }
+
+            const gen = (this.paneRestoreGen[pane] || 0) + 1;
+            this.paneRestoreGen[pane] = gen;
+            this.restoringPanes.delete(pane);
+            this.pendingVisibilityRestore.delete(pane);
+
+            // Fast path: the paused message is still mounted in the DOM
+            const targetEl = (cfg.element && cfg.element.isConnected)
+                ? cfg.element
+                : findMessageInChatList(targetId, cfg.scroller);
+
+            if (isMessageLi(targetEl))
+            {
+                const scroller = findScrollerForElement(targetEl) || this._resolvePaneScroller(pane);
+                if (scroller && scroller.isConnected)
+                {
+                    cfg.setElement(targetEl, scroller);
+                    const delta = this._alignToMessage(scroller, targetEl, { preferInstant: false });
+                    if (delta === null && document.hidden)
+                    {
+                        this.pendingVisibilityRestore.add(pane);
+                        return;
+                    }
+                    const maxSmoothDistance = Math.max(scroller.clientHeight * 1.5, 900);
+                    if (delta !== null && Math.abs(delta) > maxSmoothDistance)
+                    {
+                        this._settleAlignmentOnce(pane, gen, targetEl.id, 140);
+                    }
+                    return;
+                }
+            }
+
+            // Slow path: user scrolled far enough that Discord's virtualized list unmounted the paused message
+            this.restoringPanes.add(pane);
+            this._restoreUnmountedPaneAsync(pane, gen, targetId, channelId).catch((err) =>
+            {
+                warn("Error restoring paused message position:", err);
+            }).finally(() =>
+            {
+                if (this.paneRestoreGen[pane] === gen)
+                {
+                    this.restoringPanes.delete(pane);
+                }
+            });
+        }
+
+        async _settleAlignmentOnce(pane, gen, expectedId, delayMs)
+        {
+            const settleStartedAt = performance.now();
+            await sleepAsync(delayMs);
+            if (!this._isRestoreActive(pane, gen)) return;
+            if (this.lastManualScrollInputAt >= settleStartedAt) return;
+
+            const cfg = this._getPaneState(pane);
+            if (cfg.id !== expectedId) return;
+
+            const el = (cfg.element && cfg.element.isConnected)
+                ? cfg.element
+                : findMessageInChatList(expectedId, cfg.scroller);
+            if (!isMessageLi(el)) return;
+
+            const scroller = findScrollerForElement(el) || this._resolvePaneScroller(pane);
+            if (!scroller || !scroller.isConnected) return;
+
+            const delta = this._getScrollDeltaToChat(scroller, el);
+            if (delta !== null && Math.abs(delta) > 6)
+            {
+                cfg.setElement(el, scroller);
+                this.scrollToChat(scroller, el, 'instant');
+            }
+        }
+
+        _findDiscordJumpToMessage()
+        {
+            if (typeof this._cachedJumpToMessage === 'function')
+            {
+                return this._cachedJumpToMessage;
+            }
+
+            try
+            {
+                const win = pageWindow || window;
+                const chunk = win && win.webpackChunkdiscord_app;
+                if (!chunk || typeof chunk.push !== 'function')
+                {
+                    return null;
+                }
+
+                let wpRequire = null;
+                const grabber = (req) => { wpRequire = req; };
+                const exportedGrabber = typeof exportFunction === 'function'
+                    ? exportFunction(grabber, win)
+                    : grabber;
+                const chunkId = `dcr_${Math.random().toString(36).slice(2)}`;
+                const payload = typeof cloneInto === 'function'
+                    ? cloneInto([[chunkId], {}, null], win)
+                    : [[chunkId], {}, null];
+                payload[2] = exportedGrabber;
+
+                chunk.push(payload);
+                if (typeof chunk.pop === 'function')
+                {
+                    try
+                    {
+                        const last = chunk[chunk.length - 1];
+                        if (Array.isArray(last) && Array.isArray(last[0]) && last[0][0] === chunkId)
+                        {
+                            chunk.pop();
+                        }
+                    }
+                    catch { /* ignore */ }
+                }
+
+                if (!wpRequire || !wpRequire.c)
+                {
+                    return null;
+                }
+
+                // Cache miss only after webpack require cache is actually available
+                this._cachedJumpToMessage = null;
+
+                const isMessageActions = (obj) =>
+                {
+                    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
+                    if (obj === win || obj === document) return false;
+                    if (!Object.prototype.hasOwnProperty.call(obj, 'jumpToMessage')) return false;
+                    try
+                    {
+                        if (typeof obj.jumpToMessage !== 'function') return false;
+                        return (
+                            typeof obj.fetchMessages === 'function' ||
+                            typeof obj._sendMessage === 'function' ||
+                            typeof obj.sendMessage === 'function' ||
+                            typeof obj.deleteMessage === 'function'
+                        );
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                };
+
+                const modules = wpRequire.c;
+                for (const modId of Object.keys(modules))
+                {
+                    let mod;
+                    try { mod = modules[modId]; } catch { continue; }
+                    if (!mod || !mod.exports) continue;
+
+                    const exp = mod.exports;
+                    if (isMessageActions(exp))
+                    {
+                        const target = exp;
+                        this._cachedJumpToMessage = (args) => target.jumpToMessage(args);
+                        return this._cachedJumpToMessage;
+                    }
+
+                    if (typeof exp === 'object')
+                    {
+                        let keys;
+                        try { keys = Object.keys(exp); } catch { continue; }
+                        for (const key of keys)
+                        {
+                            let val;
+                            try { val = exp[key]; } catch { continue; }
+                            if (isMessageActions(val))
+                            {
+                                const target = val;
+                                this._cachedJumpToMessage = (args) => target.jumpToMessage(args);
+                                return this._cachedJumpToMessage;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore sandbox/Xray/Discord-internal errors and use route/scroll/hard-link fallbacks
+            }
+
+            return this._cachedJumpToMessage || null;
+        }
+
+        async _waitForMessageMount(pane, gen, channelId, targetId, timeoutMs = 1600)
+        {
+            const deadline = Date.now() + timeoutMs;
+            let checks = 0;
+            let bracketedSince = null;
+
+            while (this._isRestoreActive(pane, gen) && (checks < 3 || Date.now() < deadline))
+            {
+                checks += 1;
+                const scroller = this._resolvePaneScroller(pane);
+                const exact = findMessageInChatList(targetId, scroller);
+                if (isMessageLi(exact))
+                {
+                    return exact;
+                }
+
+                const bracketed = this._reanchorInChannel(channelId, targetId, scroller);
+                if (isMessageLi(bracketed))
+                {
+                    if (bracketedSince === null)
+                    {
+                        bracketedSince = Date.now();
+                    }
+                    else if (Date.now() - bracketedSince >= 250)
+                    {
+                        return bracketed;
+                    }
+                }
+                else
+                {
+                    bracketedSince = null;
+                }
+
+                await sleepAsync(60);
+            }
+
+            return null;
+        }
+
+        async _tryDiscordInternalJump(pane, gen, channelId, messageId, targetId)
+        {
+            const jumpFn = this._findDiscordJumpToMessage();
+            if (!jumpFn) return null;
+
+            try
+            {
+                const win = pageWindow || window;
+                const rawArgs = {
+                    channelId: String(channelId),
+                    messageId: String(messageId),
+                    flash: false,
+                };
+                const safeArgs = typeof cloneInto === 'function' ? cloneInto(rawArgs, win) : rawArgs;
+                Promise.resolve(jumpFn(safeArgs)).catch(() => { /* handled by poll timeout */ });
+            }
+            catch
+            {
+                return null;
+            }
+
+            return this._waitForMessageMount(pane, gen, channelId, targetId, 1600);
+        }
+
+        _dispatchDiscordRoute(pathname)
+        {
+            const win = pageWindow || window;
+            let idx;
+            try
+            {
+                if (win.history && win.history.state && typeof win.history.state.idx === 'number')
+                {
+                    idx = win.history.state.idx;
+                }
+            }
+            catch { /* ignore */ }
+
+            const key = `dcr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+            const rawState = idx !== undefined ? { key, idx } : { key };
+            const navState = typeof cloneInto === 'function' ? cloneInto(rawState, win) : rawState;
+
+            win.history.replaceState(navState, '', pathname);
+
+            const PopEventCtor = win.PopStateEvent || PopStateEvent;
+            try
+            {
+                win.dispatchEvent(new PopEventCtor('popstate', { state: navState }));
+            }
+            catch
+            {
+                try
+                {
+                    win.dispatchEvent(new PopEventCtor('popstate', { state: null }));
+                }
+                catch { /* ignore */ }
+            }
+        }
+
+        async _tryDiscordRouteJump(pane, gen, channelId, messageId, targetId)
+        {
+            const win = pageWindow || window;
+            const currentPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
+            const route = parseDiscordChannelPath(currentPath);
+            if (!route || route.channelId !== String(channelId))
+            {
+                return null;
+            }
+
+            const basePath = `/channels/${route.guildId}/${channelId}`;
+            const targetPath = `${basePath}/${messageId}`;
+            const originalPath = currentPath;
+            let modifiedUrl = false;
+
+            try
+            {
+                // If URL already points to this exact message, bounce through basePath briefly
+                // so Discord's router observes a messageId param transition.
+                if (currentPath === targetPath)
+                {
+                    this._dispatchDiscordRoute(basePath);
+                    modifiedUrl = true;
+                    await sleepAsync(50);
+                    if (!this._isRestoreActive(pane, gen)) return null;
+                }
+
+                this._dispatchDiscordRoute(targetPath);
+                modifiedUrl = true;
+            }
+            catch
+            {
+                return null;
+            }
+
+            const mounted = await this._waitForMessageMount(pane, gen, channelId, targetId, 1600);
+            if (mounted)
+            {
+                return mounted;
+            }
+
+            if (modifiedUrl && this._isRestoreActive(pane, gen))
+            {
+                try
+                {
+                    const nowPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
+                    if (nowPath === targetPath && originalPath !== targetPath)
+                    {
+                        win.history.replaceState(win.history.state, '', originalPath);
+                    }
+                }
+                catch { /* ignore */ }
+            }
+
+            return null;
+        }
+
+        _canHardLinkJump(channelId, targetId)
+        {
+            if (typeof sessionStorage === 'undefined') return false;
+            const win = pageWindow || window;
+            const currentPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
+            const route = parseDiscordChannelPath(currentPath);
+            if (!route || route.channelId !== String(channelId)) return false;
+
+            try
+            {
+                const rawGuard = sessionStorage.getItem(HARD_JUMP_GUARD_KEY);
+                if (rawGuard)
+                {
+                    const guard = JSON.parse(rawGuard);
+                    if (guard && guard.targetChatId === targetId && (Date.now() - guard.at) < HARD_JUMP_COOLDOWN_MS)
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch { /* ignore */ }
+
+            return true;
+        }
+
+        _triggerHardLinkJump(channelId, messageId, targetId)
+        {
+            if (!this._canHardLinkJump(channelId, targetId)) return false;
+            const win = pageWindow || window;
+            const currentPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
+            const route = parseDiscordChannelPath(currentPath);
+            if (!route || route.channelId !== String(channelId)) return false;
+
+            const hardUrl = `/channels/${route.guildId}/${channelId}/${messageId}`;
+            this._flushElapsed();
+
+            const payload = {
+                targetChatId: targetId,
+                channelId: String(channelId),
+                guildId: route.guildId,
+                messageId: String(messageId),
+                chatTimeStart: this.chatTimeStart,
+                elapsedReplayMs: this.elapsedReplayMs,
+                replaySpeed: this.replaySpeed,
+                savedAtMs: Date.now(),
+            };
+
+            try
+            {
+                sessionStorage.setItem(HARD_JUMP_STORAGE_KEY, JSON.stringify(payload));
+                sessionStorage.setItem(HARD_JUMP_GUARD_KEY, JSON.stringify({
+                    targetChatId: targetId,
+                    at: Date.now(),
+                }));
+            }
+            catch
+            {
+                return false;
+            }
+
+            log("Hard-linking back to unloaded paused message:", hardUrl);
+            showToast("Jumping back to paused message...", 2000);
+
+            try
+            {
+                if (currentPath === hardUrl && typeof win.location.reload === 'function')
+                {
+                    win.location.reload();
+                }
+                else if (typeof win.location.assign === 'function')
+                {
+                    win.location.assign(hardUrl);
+                }
+                else
+                {
+                    win.location.href = hardUrl;
+                }
+                return true;
+            }
+            catch
+            {
+                try { sessionStorage.removeItem(HARD_JUMP_STORAGE_KEY); } catch { /* ignore */ }
+                return false;
+            }
+        }
+
+        async _seekScrollerToMessage(pane, gen, channelId, targetId, targetSnowflake, maxSteps = 25)
+        {
+            let consecutiveStalls = 0;
+
+            for (let step = 0; step < maxSteps; step += 1)
+            {
+                if (!this._isRestoreActive(pane, gen)) return null;
+
+                const scroller = this._resolvePaneScroller(pane);
+                if (!scroller || !scroller.isConnected) return null;
+
+                const exact = findMessageInChatList(targetId, scroller);
+                if (isMessageLi(exact)) return exact;
+
+                const messages = getChannelMessagesInScroller(channelId, scroller);
+                const bounds = getRenderedSnowflakeBounds(messages);
+                if (!bounds) return null;
+
+                if (targetSnowflake >= bounds.first && targetSnowflake <= bounds.last)
+                {
+                    return findMessageInChatList(targetId, scroller) ||
+                        this._reanchorInChannel(channelId, targetId, scroller);
+                }
+
+                const needOlder = targetSnowflake < bounds.first;
+                const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+                if (needOlder)
+                {
+                    // If already near the top boundary, nudge away first so Discord's scroll loader re-arms
+                    if (scroller.scrollTop <= 5 && maxScrollTop > 10)
+                    {
+                        const nudge = Math.min(600, Math.floor(maxScrollTop / 2));
+                        if (nudge > 5)
+                        {
+                            scroller.scrollTop = nudge;
+                            await sleepAsync(25);
+                            if (!this._isRestoreActive(pane, gen) || !scroller.isConnected) return null;
+                        }
+                    }
+                    scroller.scrollTop = 0;
+                }
+                else
+                {
+                    if (maxScrollTop - scroller.scrollTop <= 5 && maxScrollTop > 10)
+                    {
+                        const nudge = Math.max(0, maxScrollTop - Math.min(600, Math.floor(maxScrollTop / 2)));
+                        if (nudge < maxScrollTop - 5)
+                        {
+                            scroller.scrollTop = nudge;
+                            await sleepAsync(25);
+                            if (!this._isRestoreActive(pane, gen) || !scroller.isConnected) return null;
+                        }
+                    }
+                    scroller.scrollTop = scroller.scrollHeight;
+                }
+
+                let progressed = false;
+                const stepDeadline = Date.now() + 1200;
+                let waitChecks = 0;
+
+                while (this._isRestoreActive(pane, gen) && (waitChecks < 3 || Date.now() < stepDeadline))
+                {
+                    waitChecks += 1;
+                    await sleepAsync(75);
+                    if (!this._isRestoreActive(pane, gen)) return null;
+
+                    const curScroller = this._resolvePaneScroller(pane);
+                    if (!curScroller || !curScroller.isConnected) return null;
+
+                    const foundNow = findMessageInChatList(targetId, curScroller);
+                    if (isMessageLi(foundNow)) return foundNow;
+
+                    const nowMsgs = getChannelMessagesInScroller(channelId, curScroller);
+                    const nowBounds = getRenderedSnowflakeBounds(nowMsgs);
+                    if (!nowBounds) continue;
+
+                    if (targetSnowflake >= nowBounds.first && targetSnowflake <= nowBounds.last)
+                    {
+                        return findMessageInChatList(targetId, curScroller) ||
+                            this._reanchorInChannel(channelId, targetId, curScroller);
+                    }
+
+                    if (needOlder && (nowBounds.first < bounds.first || nowBounds.last < bounds.last))
+                    {
+                        progressed = true;
+                        break;
+                    }
+                    if (!needOlder && (nowBounds.last > bounds.last || nowBounds.first > bounds.first))
+                    {
+                        progressed = true;
+                        break;
+                    }
+                }
+
+                if (progressed)
+                {
+                    consecutiveStalls = 0;
+                }
+                else
+                {
+                    consecutiveStalls += 1;
+                    if (consecutiveStalls >= 2)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            const finalScroller = this._resolvePaneScroller(pane);
+            return findMessageInChatList(targetId, finalScroller) ||
+                this._reanchorInChannel(channelId, targetId, finalScroller);
+        }
+
+        async _restoreUnmountedPaneAsync(pane, gen, targetId, channelId)
+        {
+            const parsed = parseMessageElementId(targetId);
+            if (!parsed) return;
+
+            let scroller = this._resolvePaneScroller(pane);
+            let recovered = findMessageInChatList(targetId, scroller) ||
+                this._reanchorInChannel(channelId, targetId, scroller);
+            let usedJumpApi = false;
+
+            // Tier 1A: Try Discord's internal MessageActions.jumpToMessage (zero reload, works for main & split threads)
+            if (!recovered)
+            {
+                const internalResult = await this._tryDiscordInternalJump(pane, gen, channelId, parsed.messageId, targetId);
+                if (!this._isRestoreActive(pane, gen)) return;
+                if (internalResult)
+                {
+                    recovered = internalResult;
+                    usedJumpApi = true;
+                }
+            }
+
+            // Tier 1B: For main channel, try SPA route jump (/channels/<guild|@me>/<channel>/<msgId>)
+            if (!recovered && pane === 'chat')
+            {
+                const jumpResult = await this._tryDiscordRouteJump(pane, gen, channelId, parsed.messageId, targetId);
+                if (!this._isRestoreActive(pane, gen)) return;
+                if (jumpResult)
+                {
+                    recovered = jumpResult;
+                    usedJumpApi = true;
+                }
+            }
+
+            // Tier 2: Incremental scroller seek (capped briefly when hard-link fallback is available for main chat)
+            const canHardLink = pane === 'chat' && this._canHardLinkJump(channelId, targetId);
+            if (!recovered)
+            {
+                const seekSteps = canHardLink ? 6 : 25;
+                recovered = await this._seekScrollerToMessage(pane, gen, channelId, targetId, parsed.snowflake, seekSteps);
+                if (!this._isRestoreActive(pane, gen)) return;
+            }
+
+            // Tier 3: Last-resort hard link to /channels/<guild|@me>/<channel>/<msgId> with sessionStorage state handoff
+            if ((!isMessageLi(recovered) || !recovered.isConnected) && pane === 'chat' && this._isRestoreActive(pane, gen))
+            {
+                if (this._triggerHardLinkJump(channelId, parsed.messageId, targetId))
+                {
+                    return;
+                }
+            }
+
+            if (!isMessageLi(recovered) || !recovered.isConnected)
+            {
+                const liveScroller = this._resolvePaneScroller(pane);
+                if (this._isRestoreActive(pane, gen) && (pane === 'chat' || (liveScroller && liveScroller.isConnected)))
+                {
+                    showToast("Couldn't return to paused message — scroll closer or re-queue", 2600);
+                }
+                return;
+            }
+
+            scroller = findScrollerForElement(recovered) || this._resolvePaneScroller(pane);
+            if (!scroller || !scroller.isConnected) return;
+
+            const cfg = this._getPaneState(pane);
+            cfg.setElement(recovered, scroller);
+            const delta = this._alignToMessage(scroller, recovered, { preferInstant: true });
+            if (delta === null && document.hidden)
+            {
+                this.pendingVisibilityRestore.add(pane);
+            }
+
+            // Re-align once after Discord's jump-to-message handler / virtualizer settles
+            const settleDelay = usedJumpApi ? 180 : 120;
+            const settleStartedAt = performance.now();
+            await sleepAsync(settleDelay);
+            if (!this._isRestoreActive(pane, gen)) return;
+
+            if (this.lastManualScrollInputAt < settleStartedAt)
+            {
+                const freshEl = findMessageInChatList(recovered.id, scroller) || (recovered.isConnected ? recovered : null);
+                const freshScroller = freshEl ? (findScrollerForElement(freshEl) || this._resolvePaneScroller(pane)) : scroller;
+                if (isMessageLi(freshEl) && freshScroller && freshScroller.isConnected)
+                {
+                    cfg.setElement(freshEl, freshScroller);
+                    this._alignToMessage(freshScroller, freshEl, { preferInstant: true });
+                }
+            }
+
+            if (this.paneRestoreGen[pane] === gen)
+            {
+                this.restoringPanes.delete(pane);
+                this._flushElapsed();
+                if (pane === 'chat')
+                {
+                    this.chatUpdateRoutine();
+                }
+                else
+                {
+                    this.threadUpdateRoutine();
+                }
+                if (usedJumpApi && this._isRestoreActive(pane, gen))
+                {
+                    const afterCfg = this._getPaneState(pane);
+                    if (afterCfg.id)
+                    {
+                        this._settleAlignmentOnce(pane, gen, afterCfg.id, 200);
+                    }
+                }
+            }
         }
 
         queueStartFromElement(element, options = {})
@@ -1247,6 +2455,8 @@
 
             if (inThread)
             {
+                this.pendingHardJump = null;
+                this._cancelPaneRestore('thread');
                 const hasMainActive = Boolean(this.currentChatId && this.state !== 'idle');
                 this.threadScroller = scroller || this.threadScroller;
                 this.currentThreadElement = element;
@@ -1278,6 +2488,8 @@
             }
             else
             {
+                this.pendingHardJump = null;
+                this._cancelPaneRestore('chat');
                 this.chatScroller = scroller || this.chatScroller;
                 this.currentChatElement = element;
                 this.currentChatId = element.id;
@@ -1338,6 +2550,7 @@
                 // Clear stale thread replay if starting main-only
                 if (!threadLink)
                 {
+                    this._cancelPaneRestore('thread');
                     this.currentThreadElement = null;
                     this.currentThreadId = null;
                     this.currentThreadChannelId = null;
@@ -1386,6 +2599,8 @@
             }
             this._flushElapsed();
             this._stopTimers();
+            this.pendingHardJump = null;
+            this._cancelAllRestores();
             this.lastTickPerfMs = null;
             this.state = 'paused';
             log("Paused replay at", this.chatTimeCurrent?.toLocaleTimeString(), options.origin ? `(from ${options.origin})` : '');
@@ -1415,6 +2630,7 @@
             this._clearQueuedHighlight();
             this.state = 'playing';
             this.lastTickPerfMs = performance.now();
+            this._restorePausedPosition();
             this._startTimers();
 
             const verb = wasQueued ? 'Started queued replay' : 'Resumed replay';
@@ -1465,6 +2681,8 @@
                 log("No replay is running");
             }
             this._stopTimers();
+            this.pendingHardJump = null;
+            this._cancelAllRestores();
             this._clearQueuedHighlight();
             this.state = 'idle';
             this.lastTickPerfMs = null;
@@ -1531,13 +2749,58 @@
             }
         }
 
-        _reanchorInChannel(channelId)
+        _reanchorInChannel(channelId, targetId = null, scroller = null)
         {
-            if (!channelId || !this.chatTimeCurrent) return null;
-            const candidates = Array.from(document.querySelectorAll(`li[id^="chat-messages-${channelId}-"]`));
+            if (!channelId) return null;
+            const candidates = getChannelMessagesInScroller(channelId, scroller);
             if (candidates.length === 0) return null;
 
+            const parsedTarget = parseMessageElementId(targetId);
+            if (parsedTarget)
+            {
+                const parsedCandidates = [];
+                for (const li of candidates)
+                {
+                    const parsed = parseMessageElementId(li.id);
+                    if (parsed)
+                    {
+                        parsedCandidates.push({ li, snowflake: parsed.snowflake });
+                    }
+                }
+                if (parsedCandidates.length === 0) return null;
+
+                const firstSnowflake = parsedCandidates[0].snowflake;
+                const lastSnowflake = parsedCandidates[parsedCandidates.length - 1].snowflake;
+
+                // Only re-anchor when the target's position lies within the currently rendered window.
+                // Never overwrite the target with a message from a far-away scroll window.
+                if (parsedTarget.snowflake < firstSnowflake || parsedTarget.snowflake > lastSnowflake)
+                {
+                    return null;
+                }
+
+                let best = null;
+                for (const item of parsedCandidates)
+                {
+                    if (item.snowflake <= parsedTarget.snowflake)
+                    {
+                        best = item.li;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                return best || parsedCandidates[0].li;
+            }
+
+            if (!this.chatTimeCurrent) return null;
             const targetMs = this.chatTimeCurrent.getTime();
+            const firstTime = this.getChatTime(candidates[0]);
+            const lastTime = this.getChatTime(candidates[candidates.length - 1]);
+            if (firstTime && targetMs < firstTime.getTime()) return null;
+            if (lastTime && targetMs > lastTime.getTime()) return null;
+
             let best = null;
             for (const li of candidates)
             {
@@ -1555,17 +2818,17 @@
             return best || candidates[0];
         }
 
-        _resolveConnectedElement(element, id, channelId)
+        _resolveConnectedElement(element, id, channelId, scroller = null)
         {
             if (element && element.isConnected) return element;
             if (id)
             {
-                const found = document.getElementById(id);
+                const found = findMessageInChatList(id, scroller);
                 if (isMessageLi(found)) return found;
             }
             if (channelId)
             {
-                const recovered = this._reanchorInChannel(channelId);
+                const recovered = this._reanchorInChannel(channelId, id, scroller);
                 if (isMessageLi(recovered))
                 {
                     warn("Re-anchored detached message element to", recovered.id);
@@ -1580,12 +2843,13 @@
             const current = this._resolveConnectedElement(
                 this.currentChatElement,
                 this.currentChatId,
-                this.currentChatChannelId
+                this.currentChatChannelId,
+                this.chatScroller
             );
             if (!current)
             {
                 // If user switched to a different channel, pause cleanly instead of silently stalling
-                if (this.currentChatChannelId && !location.pathname.includes(`/${this.currentChatChannelId}`))
+                if (this.currentChatChannelId && !this._isOnChannelRoute(this.currentChatChannelId))
                 {
                     this.pause({ fromSync: true });
                     showToast("Chat replay paused (switched channel)", 2400);
@@ -1616,7 +2880,8 @@
             const current = this._resolveConnectedElement(
                 this.currentThreadElement,
                 this.currentThreadId,
-                this.currentThreadChannelId
+                this.currentThreadChannelId,
+                this.threadScroller
             );
             if (!current) return;
             this.currentThreadElement = current;
@@ -1694,11 +2959,11 @@
                 return;
             }
 
-            if (this.currentChatElement || this.currentChatId)
+            if (!this.restoringPanes.has('chat') && (this.currentChatElement || this.currentChatId))
             {
                 this.chatUpdateRoutine();
             }
-            if (this.currentThreadElement || this.currentThreadId)
+            if (!this.restoringPanes.has('thread') && (this.currentThreadElement || this.currentThreadId))
             {
                 this.threadUpdateRoutine();
             }
