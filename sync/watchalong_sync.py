@@ -994,6 +994,7 @@ class SyncHub:
         self.action_forced: bool = False
         self.origin_client_id: Optional[str] = None
         self.updated_at: float = time.time()
+        self.action_updated_at: Optional[float] = None
 
         self.ws_clients: dict[str, WSClient] = {}
         self.http_pollers: dict[str, tuple[str, float]] = {}  # id -> (kind, last_seen)
@@ -1071,6 +1072,7 @@ class SyncHub:
             "originClientId": self.origin_client_id,
             "apply": broadcast_action,
             "updatedAt": self.updated_at,
+            "actionUpdatedAt": self.action_updated_at,
             "clients": self.client_counts(),
         }
         if client_id is not None:
@@ -1164,7 +1166,9 @@ class SyncHub:
         self.action_origin = origin
         self.action_forced = bool(force)
         self.origin_client_id = exclude_client_id
-        self.updated_at = time.time()
+        now = time.time()
+        self.updated_at = now
+        self.action_updated_at = now
 
         label = "PAUSED" if paused else "PLAYING"
         msg = f"{label} <- {origin}"

@@ -409,7 +409,8 @@
             this.mpvConnected = false;
             this.mpvEnrolled = false;
             this.lastHubPaused = null;
-            this.lastHubUpdatedAtMs = null;
+            this.lastHubOrigin = null;
+            this.lastHubActionUpdatedAtMs = null;
             this.clients = { discord: 0, twitch: 0, youtube: 0, mpv: 0 };
 
             this.ws = null;
@@ -481,7 +482,8 @@
             this.mpvConnected = false;
             this.mpvEnrolled = false;
             this.lastHubPaused = null;
-            this.lastHubUpdatedAtMs = null;
+            this.lastHubOrigin = null;
+            this.lastHubActionUpdatedAtMs = null;
             this.clients = { discord: 0, twitch: 0, youtube: 0, mpv: 0 };
             this.hubId = null;
             this.lastSeq = 0;
@@ -710,7 +712,10 @@
                 this.mpvConnected = Boolean(state.mpvConnected);
                 this.mpvEnrolled = Boolean(state.mpvEnrolled);
                 this.lastHubPaused = typeof state.paused === 'boolean' ? state.paused : null;
-                this.lastHubUpdatedAtMs = typeof state.updatedAt === 'number' ? state.updatedAt * 1000 : null;
+                this.lastHubOrigin = typeof state.origin === 'string' ? state.origin : null;
+                this.lastHubActionUpdatedAtMs = typeof state.actionUpdatedAt === 'number' && Number.isFinite(state.actionUpdatedAt)
+                    ? state.actionUpdatedAt * 1000
+                    : null;
                 this.clients = state.clients || this.clients;
                 info("Connected to Watchalong Sync hub via HTTP long-poll fallback");
                 this.emitChange();
@@ -813,6 +818,7 @@
                 this.clientId = msg.clientId;
             }
 
+            const prevActionSeq = this.lastActionSeq;
             if (isWelcome || hubRestarted)
             {
                 this.lastSeq = typeof msg.seq === 'number' ? msg.seq : 0;
@@ -825,16 +831,25 @@
 
             const metaChanged = this._applyMetaSnapshot(msg);
 
+            const actionSeq = typeof msg.actionSeq === 'number' ? msg.actionSeq : 0;
             if (typeof msg.paused === 'boolean')
             {
                 this.lastHubPaused = msg.paused;
             }
-            if (typeof msg.updatedAt === 'number' && Number.isFinite(msg.updatedAt))
+            if (typeof msg.origin === 'string' && msg.origin)
             {
-                this.lastHubUpdatedAtMs = msg.updatedAt * 1000;
+                this.lastHubOrigin = msg.origin;
+            }
+            if (typeof msg.actionUpdatedAt === 'number' && Number.isFinite(msg.actionUpdatedAt))
+            {
+                this.lastHubActionUpdatedAtMs = msg.actionUpdatedAt * 1000;
+            }
+            else if (msg.apply && !isWelcome && actionSeq > prevActionSeq)
+            {
+                // Fallback for hubs that predate actionUpdatedAt: record only on real pause/play actions
+                this.lastHubActionUpdatedAtMs = Date.now();
             }
 
-            const actionSeq = typeof msg.actionSeq === 'number' ? msg.actionSeq : 0;
             if (msg.apply && !isWelcome)
             {
                 const isNewAction = actionSeq > this.lastActionSeq;
@@ -1046,12 +1061,26 @@
 
     function parseDiscordChannelPath(pathname)
     {
-        const match = String(pathname || '').match(/^\/channels\/(@me|\d+)\/(\d+)(?:\/(\d+))?(?:\/|$)/);
+        const p = String(pathname || '');
+        const threadMatch = p.match(/^\/channels\/(@me|\d+)\/(\d+)\/threads\/(\d+)(?:\/(\d+))?(?:\/|$)/);
+        if (threadMatch)
+        {
+            return {
+                guildId: threadMatch[1],
+                channelId: threadMatch[2],
+                threadId: threadMatch[3],
+                messageId: threadMatch[4] || null,
+                hasThreadSuffix: true,
+            };
+        }
+        const match = p.match(/^\/channels\/(@me|\d+)\/(\d+)(?:\/(\d+))?(?:\/|$)/);
         if (!match) return null;
         return {
             guildId: match[1],
             channelId: match[2],
+            threadId: null,
             messageId: match[3] || null,
+            hasThreadSuffix: false,
         };
     }
 
@@ -1093,15 +1122,31 @@
         return !document.querySelector('ol[data-list-id="chat-messages"]');
     }
 
+    function escapeAttrSelectorValue(value)
+    {
+        return String(value || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    }
+
     function findMessageInChatList(msgId, preferredScroller = null)
     {
         if (!msgId) return null;
-        const safeId = String(msgId).replace(/"/g, '\\"');
+        const safeId = escapeAttrSelectorValue(msgId);
         if (preferredScroller && preferredScroller.isConnected)
         {
-            const scoped = preferredScroller.querySelector(`li[id="${safeId}"]`);
-            if (isMessageInChatList(scoped)) return scoped;
+            try
+            {
+                const scoped = preferredScroller.querySelector(`li[id="${safeId}"]`);
+                if (isMessageInChatList(scoped)) return scoped;
+            }
+            catch { /* ignore invalid selector */ }
         }
+        try
+        {
+            // Query inside chat-messages list first so duplicate IDs in Pinned/Search popouts never mask chat
+            const inList = document.querySelector(`ol[data-list-id="chat-messages"] li[id="${safeId}"]`);
+            if (isMessageInChatList(inList)) return inList;
+        }
+        catch { /* ignore */ }
         const byId = document.getElementById(msgId);
         if (isMessageInChatList(byId)) return byId;
         return null;
@@ -1185,8 +1230,14 @@
             this.paneRestoreGen = { chat: 0, thread: 0 };
             this.restoringPanes = new Set();
             this.pendingVisibilityRestore = new Set();
-            this.lastManualScrollInputAt = 0;
+            this.lastManualScrollInputAt = { chat: 0, thread: 0 };
+            this._wpRequire = null;
+            this._wpScannedModCount = 0;
             this._cachedJumpToMessage = undefined;
+            this._speedChangedByUser = false;
+            this._hardJumpAbortTimer = null;
+            this._hardJumpInFlight = false;
+            this._lastDispatchedRouteMsgId = null;
             this.pendingHardJump = this._consumePendingHardJump();
             this.stateListeners = new Set();
 
@@ -1194,6 +1245,24 @@
             this._setupScrollAndVisibilityListeners();
             this.sync = new WatchalongSyncClient(this);
             this.init();
+        }
+
+        _clearPendingHardJumpStorage()
+        {
+            this._hardJumpInFlight = false;
+            if (this._hardJumpAbortTimer)
+            {
+                clearTimeout(this._hardJumpAbortTimer);
+                this._hardJumpAbortTimer = null;
+            }
+            try
+            {
+                if (typeof sessionStorage !== 'undefined')
+                {
+                    sessionStorage.removeItem(HARD_JUMP_STORAGE_KEY);
+                }
+            }
+            catch { /* ignore */ }
         }
 
         _consumePendingHardJump()
@@ -1231,6 +1300,7 @@
                     pausedDuringReload: false,
                     resumedDuringReload: false,
                     pausedAtMs: null,
+                    pausedTotalMs: 0,
                 };
             }
             catch
@@ -1245,13 +1315,20 @@
             if (!pending) return;
             if (paused)
             {
-                pending.pausedDuringReload = true;
-                pending.resumedDuringReload = false;
-                pending.pausedAtMs = Date.now();
-                log("Queued pause during hard-link reload", origin ? `(from ${origin})` : '');
+                if (!pending.pausedDuringReload)
+                {
+                    pending.pausedDuringReload = true;
+                    pending.resumedDuringReload = false;
+                    pending.pausedAtMs = Date.now();
+                    log("Queued pause during hard-link reload", origin ? `(from ${origin})` : '');
+                }
             }
             else
             {
+                if (pending.pausedDuringReload && typeof pending.pausedAtMs === 'number')
+                {
+                    pending.pausedTotalMs = (pending.pausedTotalMs || 0) + Math.max(0, Date.now() - pending.pausedAtMs);
+                }
                 pending.pausedDuringReload = false;
                 pending.resumedDuringReload = true;
                 pending.pausedAtMs = null;
@@ -1259,41 +1336,59 @@
             }
         }
 
-        _isTargetInsideChatScroller(target)
+        _getScrollPaneForTarget(target)
         {
-            if (!(target instanceof Node)) return false;
-            if (target instanceof Element && (target.closest('#dcr-chatbar-controls') || target.closest('.dcr-popover')))
+            if (!target || typeof target.nodeType !== 'number') return null;
+            const el = target.nodeType === 1 ? target : target.parentElement;
+            if (!el || typeof el.closest !== 'function') return null;
+            if (el.closest('#dcr-chatbar-controls') || el.closest('.dcr-popover'))
             {
-                return false;
+                return null;
             }
-            if (this.chatScroller && this.chatScroller.isConnected && this.chatScroller.contains(target))
+            if (this.threadScroller && this.threadScroller.isConnected && this.threadScroller.contains(el))
             {
-                return true;
+                return 'thread';
             }
-            if (this.threadScroller && this.threadScroller.isConnected && this.threadScroller.contains(target))
+            if (this.chatScroller && this.chatScroller.isConnected && this.chatScroller.contains(el))
             {
-                return true;
+                return 'chat';
             }
-            if (target instanceof Element && target.closest('ol[data-list-id="chat-messages"]'))
+            const list = el.closest('ol[data-list-id="chat-messages"]');
+            if (list)
             {
-                return true;
+                return list.closest('main') ? 'chat' : 'thread';
             }
-            return false;
+            return null;
         }
 
         _setupScrollAndVisibilityListeners()
         {
             const markManualScroll = (e) =>
             {
-                if (this._isTargetInsideChatScroller(e.target))
+                const pane = this._getScrollPaneForTarget(e.target);
+                if (pane)
                 {
-                    this.lastManualScrollInputAt = performance.now();
+                    this.lastManualScrollInputAt[pane] = performance.now();
                 }
             };
 
             document.addEventListener('wheel', markManualScroll, { capture: true, passive: true });
             document.addEventListener('touchstart', markManualScroll, { capture: true, passive: true });
-            document.addEventListener('pointerdown', markManualScroll, { capture: true, passive: true });
+            // For pointerdown, only treat direct hits on the scroller element itself (scrollbar drag),
+            // never ordinary clicks on messages to refocus the Discord window.
+            document.addEventListener('pointerdown', (e) =>
+            {
+                const target = e.target;
+                if (!target) return;
+                if (this.chatScroller && this.chatScroller.isConnected && target === this.chatScroller)
+                {
+                    this.lastManualScrollInputAt.chat = performance.now();
+                }
+                else if (this.threadScroller && this.threadScroller.isConnected && target === this.threadScroller)
+                {
+                    this.lastManualScrollInputAt.thread = performance.now();
+                }
+            }, { capture: true, passive: true });
             document.addEventListener('keydown', (e) =>
             {
                 if (
@@ -1305,9 +1400,10 @@
                     e.key === 'ArrowDown'
                 )
                 {
-                    if (this._isTargetInsideChatScroller(e.target) || this._isTargetInsideChatScroller(document.activeElement))
+                    const pane = this._getScrollPaneForTarget(e.target) || this._getScrollPaneForTarget(document.activeElement);
+                    if (pane)
                     {
-                        this.lastManualScrollInputAt = performance.now();
+                        this.lastManualScrollInputAt[pane] = performance.now();
                     }
                 }
             }, true);
@@ -1398,7 +1494,7 @@
 
         async _completePendingHardJump(payload)
         {
-            const deadline = Date.now() + 15000;
+            const deadline = Date.now() + 40000;
             let checks = 0;
             let targetEl = null;
             let bracketedSince = null;
@@ -1440,32 +1536,25 @@
                 await sleepAsync(100);
             }
 
-            if (
-                this.pendingHardJump !== payload ||
-                this.state !== 'idle' ||
-                !isMessageLi(targetEl) ||
-                !targetEl.isConnected
-            )
+            if (this.pendingHardJump !== payload || this.state !== 'idle')
             {
                 return;
             }
 
-            const scroller = findScrollerForElement(targetEl) || this._resolvePaneScroller('chat');
+            if (!isMessageLi(targetEl) || !targetEl.isConnected)
+            {
+                if (this._isOnChannelRoute(payload.channelId))
+                {
+                    showToast("Couldn't finish returning to paused message — re-queue to continue", 2800);
+                }
+                return;
+            }
+
+            let scroller = findScrollerForElement(targetEl) || this._resolvePaneScroller('chat');
             if (!scroller || !scroller.isConnected) return;
 
-            this.replaySpeed = typeof payload.replaySpeed === 'number' && payload.replaySpeed > 0
-                ? payload.replaySpeed
-                : this.replaySpeed;
-            this.chatScroller = scroller;
-            this.currentChatElement = targetEl;
-            this.currentChatId = targetEl.id;
-            this.currentChatChannelId = payload.channelId;
-            this.lastStartedChatId = targetEl.id;
-            this.chatTimeStart = payload.chatTimeStart;
-
-            this._alignToMessage(scroller, targetEl, { preferInstant: true });
-
-            // Wait briefly for Discord's initial jump-to-message centering to settle, then re-align
+            // Align and wait for Discord's initial jump-to-message centering BEFORE mutating live replay fields
+            let alignDelta = this._alignToMessage(scroller, targetEl, { preferInstant: true });
             const settleStartedAt = performance.now();
             await sleepAsync(200);
             if (
@@ -1477,22 +1566,35 @@
                 return;
             }
 
-            if (this.lastManualScrollInputAt < settleStartedAt)
+            if (this.lastManualScrollInputAt.chat < settleStartedAt)
             {
                 const freshEl = findMessageInChatList(targetEl.id, scroller) || (targetEl.isConnected ? targetEl : null);
                 const freshScroller = freshEl ? (findScrollerForElement(freshEl) || this._resolvePaneScroller('chat')) : scroller;
                 if (isMessageLi(freshEl) && freshScroller && freshScroller.isConnected)
                 {
-                    this.currentChatElement = freshEl;
-                    this.currentChatId = freshEl.id;
-                    this.chatScroller = freshScroller;
-                    this._alignToMessage(freshScroller, freshEl, { preferInstant: true });
+                    targetEl = freshEl;
+                    scroller = freshScroller;
+                    alignDelta = this._alignToMessage(freshScroller, freshEl, { preferInstant: true });
                 }
             }
 
+            if (!isMessageLi(targetEl) || !targetEl.isConnected || !scroller || !scroller.isConnected)
+            {
+                return;
+            }
+
+            const hubPausedAfterSave = Boolean(
+                this.sync.connected &&
+                this.sync.lastHubPaused === true &&
+                (this.sync.syncEnabled || this.sync.lastHubOrigin === 'dashboard') &&
+                payload.syncHubId &&
+                this.sync.hubId === payload.syncHubId &&
+                typeof payload.syncActionSeq === 'number' &&
+                this.sync.lastActionSeq > payload.syncActionSeq
+            );
             const stayPaused = Boolean(
                 payload.pausedDuringReload ||
-                (this.sync.connected && this.sync.lastHubPaused === true && !payload.resumedDuringReload)
+                (hubPausedAfterSave && !payload.resumedDuringReload)
             );
 
             let endMs = Date.now();
@@ -1502,23 +1604,63 @@
                 {
                     endMs = payload.pausedAtMs;
                 }
-                else if (typeof this.sync.lastHubUpdatedAtMs === 'number')
+                else if (typeof this.sync.lastHubActionUpdatedAtMs === 'number')
                 {
-                    endMs = Math.max(payload.savedAtMs, Math.min(Date.now(), this.sync.lastHubUpdatedAtMs));
+                    endMs = Math.max(payload.savedAtMs, Math.min(Date.now(), this.sync.lastHubActionUpdatedAtMs));
+                }
+                else
+                {
+                    endMs = payload.savedAtMs;
                 }
             }
 
-            const reloadDeltaMs = Math.min(HARD_JUMP_TTL_MS, Math.max(0, endMs - payload.savedAtMs)) * this.replaySpeed;
-            this.elapsedReplayMs = payload.elapsedReplayMs + reloadDeltaMs;
-            this.chatTimeCurrent = new Date(this.chatTimeStart + this.elapsedReplayMs);
+            const effectiveSpeed = (!this._speedChangedByUser && typeof payload.replaySpeed === 'number' && payload.replaySpeed > 0)
+                ? payload.replaySpeed
+                : this.replaySpeed;
+            const activeReloadMs = Math.max(0, endMs - payload.savedAtMs - (payload.pausedTotalMs || 0));
+            const reloadDeltaMs = Math.min(HARD_JUMP_TTL_MS, activeReloadMs) * effectiveSpeed;
+            const nextElapsedMs = payload.elapsedReplayMs + reloadDeltaMs;
+            const nextChatTime = new Date(payload.chatTimeStart + nextElapsedMs);
+
+            // Clear anti-loop guard once the hard-linked message successfully mounted
+            try
+            {
+                if (typeof sessionStorage !== 'undefined')
+                {
+                    sessionStorage.removeItem(HARD_JUMP_GUARD_KEY);
+                }
+            }
+            catch { /* ignore */ }
+
             this.pendingHardJump = null;
+
+            if (nextChatTime.getTime() >= Date.now())
+            {
+                log("Replay reached current time during hard-link reload");
+                showToast("Chat replay reached live messages");
+                this._emitState();
+                return;
+            }
+
+            // Atomically commit replay state only after all abort and live-time checks pass
+            this.replaySpeed = effectiveSpeed;
+            this.chatScroller = scroller;
+            this.currentChatElement = targetEl;
+            this.currentChatId = targetEl.id;
+            this.currentChatChannelId = payload.channelId;
+            this.lastStartedChatId = targetEl.id;
+            this.chatTimeStart = payload.chatTimeStart;
+            this.elapsedReplayMs = nextElapsedMs;
+            this.chatTimeCurrent = nextChatTime;
+
+            const threadHint = payload.hadLinkedThread ? ' (re-link split thread if needed)' : '';
 
             if (stayPaused)
             {
                 this.state = 'paused';
                 this.lastTickPerfMs = null;
                 log("Restored paused message after hard-link reload (staying paused)", targetEl.id);
-                showToast("Returned to paused message (paused)", 2200);
+                showToast(`Returned to paused message (paused)${threadHint}`, 2600);
                 this._emitState();
                 return;
             }
@@ -1527,14 +1669,19 @@
             this.paneRestoreGen.chat = gen;
             this.state = 'playing';
             this.lastTickPerfMs = performance.now();
+            if (document.hidden || alignDelta === null)
+            {
+                this.pendingVisibilityRestore.add('chat');
+            }
             this._startTimers();
             this.chatUpdateRoutine();
-            if (this.currentChatId)
+            if (this.state === 'playing' && this.currentChatId)
             {
                 this._settleAlignmentOnce('chat', gen, this.currentChatId, 250);
+                this._settleAlignmentOnce('chat', gen, this.currentChatId, 750);
             }
             log("Restored paused message after hard-link reload — replay resumed", targetEl.id);
-            showToast("Returned to paused message — replay resumed", 2200);
+            showToast(`Returned to paused message — replay resumed${threadHint}`, 2600);
             this._emitState();
         }
 
@@ -1552,7 +1699,7 @@
             const cleaned = String(link).trim().split(/[?#]/)[0];
             if (cleaned.startsWith('chat-messages-'))
             {
-                const byId = document.getElementById(cleaned);
+                const byId = findMessageInChatList(cleaned);
                 return isMessageLi(byId) ? byId : null;
             }
             const splits = cleaned.split('/').filter(Boolean);
@@ -1563,7 +1710,7 @@
                 error("Invalid chat link", link);
                 return null;
             }
-            const element = document.getElementById(`chat-messages-${channel}-${id}`);
+            const element = findMessageInChatList(`chat-messages-${channel}-${id}`);
             if (isMessageLi(element))
             {
                 return element;
@@ -1633,9 +1780,10 @@
 
         scrollToChat(scroller, element, behavior = 'smooth')
         {
-            if (!scroller || !element) return 0;
+            if (!scroller || !element || !scroller.isConnected || !element.isConnected) return 0;
             const scrollerRect = scroller.getBoundingClientRect();
             const elRect = element.getBoundingClientRect();
+            if (scrollerRect.height <= 0 || elRect.height <= 0) return 0;
             const targetBottom = scrollerRect.bottom - 30;
             const y = elRect.bottom - targetBottom;
             if (behavior === 'instant' || document.hidden)
@@ -1665,14 +1813,15 @@
         _isOnChannelRoute(channelId)
         {
             if (!channelId) return false;
+            const cid = String(channelId);
             const win = pageWindow || window;
             const pathname = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
             const route = parseDiscordChannelPath(pathname);
             if (route)
             {
-                return route.channelId === String(channelId);
+                return route.channelId === cid || route.threadId === cid;
             }
-            return pathname.includes(`/${channelId}`);
+            return pathname.includes(`/${cid}`);
         }
 
         _getPaneState(pane)
@@ -1763,6 +1912,15 @@
             }
         }
 
+        _isThreadScrollerShowingOtherChannel(scroller, expectedChannelId)
+        {
+            if (!scroller || !scroller.isConnected || !expectedChannelId) return false;
+            const anyMsg = scroller.querySelector('ol[data-list-id="chat-messages"] li[id^="chat-messages-"]');
+            if (!isMessageLi(anyMsg)) return false;
+            const foundChannelId = extractChannelIdFromMessageId(anyMsg.id);
+            return Boolean(foundChannelId && foundChannelId !== String(expectedChannelId));
+        }
+
         _restorePaneToMessage(pane)
         {
             const cfg = this._getPaneState(pane);
@@ -1770,10 +1928,26 @@
             const channelId = cfg.channelId || extractChannelIdFromMessageId(targetId);
             if (!targetId) return;
 
-            // If user switched to a different channel while paused, let chatUpdateRoutine pause cleanly
+            // If user switched to a different channel while paused, do not restore
             if (pane === 'chat' && channelId && !this._isOnChannelRoute(channelId))
             {
                 return;
+            }
+            if (pane === 'thread')
+            {
+                if (this.currentChatChannelId && !this._isOnChannelRoute(this.currentChatChannelId))
+                {
+                    return;
+                }
+                const liveThreadScroller = this._resolvePaneScroller('thread');
+                if (!liveThreadScroller || !liveThreadScroller.isConnected)
+                {
+                    return;
+                }
+                if (this._isThreadScrollerShowingOtherChannel(liveThreadScroller, channelId))
+                {
+                    return;
+                }
             }
 
             const gen = (this.paneRestoreGen[pane] || 0) + 1;
@@ -1793,13 +1967,13 @@
                 {
                     cfg.setElement(targetEl, scroller);
                     const delta = this._alignToMessage(scroller, targetEl, { preferInstant: false });
-                    if (delta === null && document.hidden)
+                    if (document.hidden || delta === null)
                     {
                         this.pendingVisibilityRestore.add(pane);
                         return;
                     }
                     const maxSmoothDistance = Math.max(scroller.clientHeight * 1.5, 900);
-                    if (delta !== null && Math.abs(delta) > maxSmoothDistance)
+                    if (Math.abs(delta) > maxSmoothDistance)
                     {
                         this._settleAlignmentOnce(pane, gen, targetEl.id, 140);
                     }
@@ -1826,7 +2000,7 @@
             const settleStartedAt = performance.now();
             await sleepAsync(delayMs);
             if (!this._isRestoreActive(pane, gen)) return;
-            if (this.lastManualScrollInputAt >= settleStartedAt) return;
+            if ((this.lastManualScrollInputAt[pane] || 0) >= settleStartedAt) return;
 
             const cfg = this._getPaneState(pane);
             if (cfg.id !== expectedId) return;
@@ -1847,24 +2021,27 @@
             }
         }
 
-        _findDiscordJumpToMessage()
+        _getDiscordWebpackRequire()
         {
-            if (typeof this._cachedJumpToMessage === 'function')
+            if (this._wpRequire && this._wpRequire.c)
             {
-                return this._cachedJumpToMessage;
+                return this._wpRequire;
             }
-
             try
             {
                 const win = pageWindow || window;
-                const chunk = win && win.webpackChunkdiscord_app;
+                const rawWin = (win && win.wrappedJSObject) ? win.wrappedJSObject : win;
+                const chunk = rawWin && rawWin.webpackChunkdiscord_app;
                 if (!chunk || typeof chunk.push !== 'function')
                 {
                     return null;
                 }
 
                 let wpRequire = null;
-                const grabber = (req) => { wpRequire = req; };
+                const grabber = (req) =>
+                {
+                    wpRequire = (req && req.wrappedJSObject) ? req.wrappedJSObject : req;
+                };
                 const exportedGrabber = typeof exportFunction === 'function'
                     ? exportFunction(grabber, win)
                     : grabber;
@@ -1888,22 +2065,65 @@
                     catch { /* ignore */ }
                 }
 
+                if (wpRequire && wpRequire.c)
+                {
+                    this._wpRequire = wpRequire;
+                    return wpRequire;
+                }
+            }
+            catch
+            {
+                // Ignore sandbox/Xray/Discord-internal errors
+            }
+            return null;
+        }
+
+        _findDiscordJumpToMessage()
+        {
+            if (typeof this._cachedJumpToMessage === 'function')
+            {
+                return this._cachedJumpToMessage;
+            }
+
+            try
+            {
+                const win = pageWindow || window;
+                const rawWin = (win && win.wrappedJSObject) ? win.wrappedJSObject : win;
+                const wpRequire = this._getDiscordWebpackRequire();
                 if (!wpRequire || !wpRequire.c)
                 {
                     return null;
                 }
 
-                // Cache miss only after webpack require cache is actually available
+                const modules = wpRequire.c;
+                const modIds = Object.keys(modules);
+                // Avoid re-scanning the entire cache on repeated misses unless new modules loaded
+                if (this._cachedJumpToMessage === null && modIds.length === this._wpScannedModCount)
+                {
+                    return null;
+                }
+                this._wpScannedModCount = modIds.length;
                 this._cachedJumpToMessage = null;
+
+                const isUnsafeContainer = (obj) =>
+                    !obj ||
+                    (typeof obj !== 'object' && typeof obj !== 'function') ||
+                    obj === win ||
+                    obj === rawWin ||
+                    obj === window ||
+                    obj === document ||
+                    Array.isArray(obj) ||
+                    typeof obj.nodeType === 'number';
 
                 const isMessageActions = (obj) =>
                 {
-                    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
-                    if (obj === win || obj === document) return false;
-                    if (!Object.prototype.hasOwnProperty.call(obj, 'jumpToMessage')) return false;
+                    if (isUnsafeContainer(obj)) return false;
                     try
                     {
-                        if (typeof obj.jumpToMessage !== 'function') return false;
+                        if (!('jumpToMessage' in obj) || typeof obj.jumpToMessage !== 'function')
+                        {
+                            return false;
+                        }
                         return (
                             typeof obj.fetchMessages === 'function' ||
                             typeof obj._sendMessage === 'function' ||
@@ -1917,14 +2137,17 @@
                     }
                 };
 
-                const modules = wpRequire.c;
-                for (const modId of Object.keys(modules))
+                const commonKeys = ['default', 'A', 'Ay', 'Z', 'ZP'];
+
+                for (const modId of modIds)
                 {
                     let mod;
                     try { mod = modules[modId]; } catch { continue; }
                     if (!mod || !mod.exports) continue;
 
                     const exp = mod.exports;
+                    if (isUnsafeContainer(exp)) continue;
+
                     if (isMessageActions(exp))
                     {
                         const target = exp;
@@ -1934,10 +2157,26 @@
 
                     if (typeof exp === 'object')
                     {
+                        const checked = new Set();
+                        for (const key of commonKeys)
+                        {
+                            if (!Object.prototype.hasOwnProperty.call(exp, key)) continue;
+                            checked.add(key);
+                            let val;
+                            try { val = exp[key]; } catch { continue; }
+                            if (isMessageActions(val))
+                            {
+                                const target = val;
+                                this._cachedJumpToMessage = (args) => target.jumpToMessage(args);
+                                return this._cachedJumpToMessage;
+                            }
+                        }
+
                         let keys;
                         try { keys = Object.keys(exp); } catch { continue; }
                         for (const key of keys)
                         {
+                            if (checked.has(key)) continue;
                             let val;
                             try { val = exp[key]; } catch { continue; }
                             if (isMessageActions(val))
@@ -1958,7 +2197,7 @@
             return this._cachedJumpToMessage || null;
         }
 
-        async _waitForMessageMount(pane, gen, channelId, targetId, timeoutMs = 1600)
+        async _waitForMessageMount(pane, gen, channelId, targetId, timeoutMs = 3000)
         {
             const deadline = Date.now() + timeoutMs;
             let checks = 0;
@@ -2009,16 +2248,24 @@
                     channelId: String(channelId),
                     messageId: String(messageId),
                     flash: false,
+                    jumpType: 'INSTANT',
                 };
                 const safeArgs = typeof cloneInto === 'function' ? cloneInto(rawArgs, win) : rawArgs;
-                Promise.resolve(jumpFn(safeArgs)).catch(() => { /* handled by poll timeout */ });
+                const res = jumpFn(safeArgs);
+                if (res && typeof res.catch === 'function')
+                {
+                    const noop = typeof exportFunction === 'function'
+                        ? exportFunction(() => { /* handled by mount poll */ }, win)
+                        : () => { /* handled by mount poll */ };
+                    try { res.catch(noop); } catch { /* ignore cross-compartment rejection hook errors */ }
+                }
             }
             catch
             {
                 return null;
             }
 
-            return this._waitForMessageMount(pane, gen, channelId, targetId, 1600);
+            return this._waitForMessageMount(pane, gen, channelId, targetId, 3000);
         }
 
         _dispatchDiscordRoute(pathname)
@@ -2043,82 +2290,143 @@
             const PopEventCtor = win.PopStateEvent || PopStateEvent;
             try
             {
-                win.dispatchEvent(new PopEventCtor('popstate', { state: navState }));
+                const eventInit = typeof cloneInto === 'function'
+                    ? cloneInto({ state: rawState }, win)
+                    : { state: navState };
+                win.dispatchEvent(new PopEventCtor('popstate', eventInit));
             }
             catch
             {
                 try
                 {
-                    win.dispatchEvent(new PopEventCtor('popstate', { state: null }));
+                    const fallbackInit = typeof cloneInto === 'function'
+                        ? cloneInto({ state: null }, win)
+                        : { state: null };
+                    win.dispatchEvent(new PopEventCtor('popstate', fallbackInit));
                 }
-                catch { /* ignore */ }
+                catch
+                {
+                    try { win.dispatchEvent(new PopEventCtor('popstate')); } catch { /* ignore */ }
+                }
             }
+        }
+
+        _buildRoutePathsForChannel(route, channelId, messageId)
+        {
+            if (!route) return null;
+            const cid = String(channelId);
+            if (route.hasThreadSuffix)
+            {
+                if (route.threadId === cid)
+                {
+                    const basePath = `/channels/${route.guildId}/${route.channelId}/threads/${route.threadId}`;
+                    return { basePath, targetPath: `${basePath}/${messageId}` };
+                }
+                // Parent channel while a split thread suffix is open in the URL — do not strip /threads/<id>
+                return null;
+            }
+            if (route.channelId !== cid) return null;
+            const basePath = `/channels/${route.guildId}/${cid}`;
+            return { basePath, targetPath: `${basePath}/${messageId}` };
         }
 
         async _tryDiscordRouteJump(pane, gen, channelId, messageId, targetId)
         {
             const win = pageWindow || window;
-            const currentPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
+            const loc = (win && win.location) ? win.location : location;
+            const currentPath = loc.pathname || '';
+            const originalUrl = `${currentPath}${loc.search || ''}${loc.hash || ''}`;
+            let originalState = null;
+            try { originalState = win.history ? win.history.state : null; } catch { /* ignore */ }
+
             const route = parseDiscordChannelPath(currentPath);
-            if (!route || route.channelId !== String(channelId))
+            const paths = this._buildRoutePathsForChannel(route, channelId, messageId);
+            if (!paths)
             {
                 return null;
             }
 
-            const basePath = `/channels/${route.guildId}/${channelId}`;
-            const targetPath = `${basePath}/${messageId}`;
-            const originalPath = currentPath;
+            const { basePath, targetPath } = paths;
             let modifiedUrl = false;
+            let onBaseBounce = false;
+
+            const rollbackUrl = () =>
+            {
+                if (!modifiedUrl) return;
+                try
+                {
+                    const nowPath = ((win && win.location) ? win.location.pathname : location.pathname) || '';
+                    if ((nowPath === targetPath || nowPath === basePath) && nowPath !== currentPath)
+                    {
+                        win.history.replaceState(originalState, '', originalUrl);
+                    }
+                }
+                catch { /* ignore */ }
+            };
 
             try
             {
-                // If URL already points to this exact message, bounce through basePath briefly
-                // so Discord's router observes a messageId param transition.
-                if (currentPath === targetPath)
+                // If URL (or Discord's router from a prior interrupted jump) already points to this exact message,
+                // bounce through basePath briefly so Discord's router observes a messageId param transition.
+                if (route.messageId === String(messageId) || this._lastDispatchedRouteMsgId === String(messageId))
                 {
                     this._dispatchDiscordRoute(basePath);
+                    this._lastDispatchedRouteMsgId = null;
                     modifiedUrl = true;
+                    onBaseBounce = true;
                     await sleepAsync(50);
-                    if (!this._isRestoreActive(pane, gen)) return null;
+                    if (!this._isRestoreActive(pane, gen))
+                    {
+                        if (onBaseBounce) rollbackUrl();
+                        return null;
+                    }
                 }
 
                 this._dispatchDiscordRoute(targetPath);
+                this._lastDispatchedRouteMsgId = String(messageId);
                 modifiedUrl = true;
+                onBaseBounce = false;
             }
             catch
             {
+                rollbackUrl();
                 return null;
             }
 
-            const mounted = await this._waitForMessageMount(pane, gen, channelId, targetId, 1600);
+            const mounted = await this._waitForMessageMount(pane, gen, channelId, targetId, 3000);
             if (mounted)
             {
                 return mounted;
             }
 
-            if (modifiedUrl && this._isRestoreActive(pane, gen))
+            // Only roll back URL if the restore is still active (meaning Discord's router timed out/ignored it);
+            // if aborted mid-flight while Discord's router already accepted targetPath, leave history consistent.
+            if (this._isRestoreActive(pane, gen))
             {
-                try
-                {
-                    const nowPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
-                    if (nowPath === targetPath && originalPath !== targetPath)
-                    {
-                        win.history.replaceState(win.history.state, '', originalPath);
-                    }
-                }
-                catch { /* ignore */ }
+                rollbackUrl();
+                this._lastDispatchedRouteMsgId = null;
             }
-
             return null;
         }
 
         _canHardLinkJump(channelId, targetId)
         {
-            if (typeof sessionStorage === 'undefined') return false;
+            if (document.hidden) return false;
+            try
+            {
+                if (typeof sessionStorage === 'undefined') return false;
+            }
+            catch
+            {
+                return false;
+            }
+
             const win = pageWindow || window;
             const currentPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
             const route = parseDiscordChannelPath(currentPath);
-            if (!route || route.channelId !== String(channelId)) return false;
+            if (!route) return false;
+            const cid = String(channelId);
+            if (route.channelId !== cid && route.threadId !== cid) return false;
 
             try
             {
@@ -2143,20 +2451,27 @@
             const win = pageWindow || window;
             const currentPath = (win && win.location && win.location.pathname) ? win.location.pathname : location.pathname;
             const route = parseDiscordChannelPath(currentPath);
-            if (!route || route.channelId !== String(channelId)) return false;
+            if (!route) return false;
 
-            const hardUrl = `/channels/${route.guildId}/${channelId}/${messageId}`;
+            const cid = String(channelId);
+            const hardUrl = (route.hasThreadSuffix && route.threadId === cid)
+                ? `/channels/${route.guildId}/${route.channelId}/threads/${route.threadId}/${messageId}`
+                : `/channels/${route.guildId}/${cid}/${messageId}`;
+
             this._flushElapsed();
 
             const payload = {
                 targetChatId: targetId,
-                channelId: String(channelId),
+                channelId: cid,
                 guildId: route.guildId,
                 messageId: String(messageId),
                 chatTimeStart: this.chatTimeStart,
                 elapsedReplayMs: this.elapsedReplayMs,
                 replaySpeed: this.replaySpeed,
                 savedAtMs: Date.now(),
+                syncHubId: this.sync.connected ? this.sync.hubId : null,
+                syncActionSeq: this.sync.connected ? this.sync.lastActionSeq : null,
+                hadLinkedThread: Boolean(this.currentThreadId),
             };
 
             try
@@ -2175,9 +2490,46 @@
             log("Hard-linking back to unloaded paused message:", hardUrl);
             showToast("Jumping back to paused message...", 2000);
 
+            // Stop playback ticks while browser navigates so chatUpdateRoutine doesn't auto-pause
+            // and wipe HARD_JUMP_STORAGE_KEY before page unload begins.
+            this._hardJumpInFlight = true;
+            this._stopTimers();
+
+            // Safety cleanup in case browser beforeunload prompt cancels navigation (e.g. active voice call)
+            if (this._hardJumpAbortTimer)
+            {
+                clearTimeout(this._hardJumpAbortTimer);
+            }
+            this._hardJumpAbortTimer = setTimeout(() =>
+            {
+                this._hardJumpAbortTimer = null;
+                if (!this._hardJumpInFlight) return;
+                this._hardJumpInFlight = false;
+                this._clearPendingHardJumpStorage();
+                if (this.state === 'playing' && this.currentChatId === targetId && !findMessageInChatList(targetId, this.chatScroller))
+                {
+                    this.pause({ fromSync: true });
+                    showToast("Navigation cancelled — scroll closer or press Play to retry", 2600);
+                }
+            }, 4000);
             try
             {
-                if (currentPath === hardUrl && typeof win.location.reload === 'function')
+                win.addEventListener('pagehide', () =>
+                {
+                    this._hardJumpInFlight = false;
+                    if (this._hardJumpAbortTimer)
+                    {
+                        clearTimeout(this._hardJumpAbortTimer);
+                        this._hardJumpAbortTimer = null;
+                    }
+                }, { once: true });
+            }
+            catch { /* ignore */ }
+
+            try
+            {
+                const normalizedCurrent = currentPath.replace(/\/+$/, '');
+                if (normalizedCurrent === hardUrl && typeof win.location.reload === 'function')
                 {
                     win.location.reload();
                 }
@@ -2193,7 +2545,9 @@
             }
             catch
             {
-                try { sessionStorage.removeItem(HARD_JUMP_STORAGE_KEY); } catch { /* ignore */ }
+                this._hardJumpInFlight = false;
+                this._clearPendingHardJumpStorage();
+                this._startTimers();
                 return false;
             }
         }
@@ -2206,15 +2560,31 @@
             {
                 if (!this._isRestoreActive(pane, gen)) return null;
 
-                const scroller = this._resolvePaneScroller(pane);
+                let scroller = this._resolvePaneScroller(pane);
                 if (!scroller || !scroller.isConnected) return null;
 
                 const exact = findMessageInChatList(targetId, scroller);
                 if (isMessageLi(exact)) return exact;
 
-                const messages = getChannelMessagesInScroller(channelId, scroller);
-                const bounds = getRenderedSnowflakeBounds(messages);
-                if (!bounds) return null;
+                // If Discord is transiently showing loading skeletons after a jump attempt, wait briefly
+                let messages = getChannelMessagesInScroller(channelId, scroller);
+                let bounds = getRenderedSnowflakeBounds(messages);
+                if (!bounds)
+                {
+                    const skelDeadline = Date.now() + 1500;
+                    while (!bounds && this._isRestoreActive(pane, gen) && Date.now() < skelDeadline)
+                    {
+                        await sleepAsync(80);
+                        if (!this._isRestoreActive(pane, gen)) return null;
+                        scroller = this._resolvePaneScroller(pane);
+                        if (!scroller || !scroller.isConnected) return null;
+                        const found = findMessageInChatList(targetId, scroller);
+                        if (isMessageLi(found)) return found;
+                        messages = getChannelMessagesInScroller(channelId, scroller);
+                        bounds = getRenderedSnowflakeBounds(messages);
+                    }
+                    if (!bounds) return null;
+                }
 
                 if (targetSnowflake >= bounds.first && targetSnowflake <= bounds.last)
                 {
@@ -2226,14 +2596,14 @@
                 const maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
                 if (needOlder)
                 {
-                    // If already near the top boundary, nudge away first so Discord's scroll loader re-arms
+                    // If already near the top boundary, nudge far enough away to re-arm Discord's scroll loader
                     if (scroller.scrollTop <= 5 && maxScrollTop > 10)
                     {
-                        const nudge = Math.min(600, Math.floor(maxScrollTop / 2));
+                        const nudge = Math.min(Math.max(scroller.clientHeight, 1000), Math.floor(maxScrollTop * 0.6));
                         if (nudge > 5)
                         {
                             scroller.scrollTop = nudge;
-                            await sleepAsync(25);
+                            await sleepAsync(80);
                             if (!this._isRestoreActive(pane, gen) || !scroller.isConnected) return null;
                         }
                     }
@@ -2243,11 +2613,11 @@
                 {
                     if (maxScrollTop - scroller.scrollTop <= 5 && maxScrollTop > 10)
                     {
-                        const nudge = Math.max(0, maxScrollTop - Math.min(600, Math.floor(maxScrollTop / 2)));
+                        const nudge = Math.max(0, maxScrollTop - Math.min(Math.max(scroller.clientHeight, 1000), Math.floor(maxScrollTop * 0.6)));
                         if (nudge < maxScrollTop - 5)
                         {
                             scroller.scrollTop = nudge;
-                            await sleepAsync(25);
+                            await sleepAsync(80);
                             if (!this._isRestoreActive(pane, gen) || !scroller.isConnected) return null;
                         }
                     }
@@ -2255,7 +2625,7 @@
                 }
 
                 let progressed = false;
-                const stepDeadline = Date.now() + 1200;
+                const stepDeadline = Date.now() + 2200;
                 let waitChecks = 0;
 
                 while (this._isRestoreActive(pane, gen) && (waitChecks < 3 || Date.now() < stepDeadline))
@@ -2280,12 +2650,13 @@
                             this._reanchorInChannel(channelId, targetId, curScroller);
                     }
 
-                    if (needOlder && (nowBounds.first < bounds.first || nowBounds.last < bounds.last))
+                    // Require actual leading-edge pagination progress (never count opposite-end virtualizer trims)
+                    if (needOlder && nowBounds.first < bounds.first)
                     {
                         progressed = true;
                         break;
                     }
-                    if (!needOlder && (nowBounds.last > bounds.last || nowBounds.first > bounds.first))
+                    if (!needOlder && nowBounds.last > bounds.last)
                     {
                         progressed = true;
                         break;
@@ -2321,8 +2692,9 @@
                 this._reanchorInChannel(channelId, targetId, scroller);
             let usedJumpApi = false;
 
-            // Tier 1A: Try Discord's internal MessageActions.jumpToMessage (zero reload, works for main & split threads)
-            if (!recovered)
+            // Tier 1A: For main chat pane, try Discord's internal MessageActions.jumpToMessage (zero reload).
+            // Never invoke jumpToMessage for a split thread pane, as it navigates <main> away from the main channel.
+            if (!recovered && pane === 'chat')
             {
                 const internalResult = await this._tryDiscordInternalJump(pane, gen, channelId, parsed.messageId, targetId);
                 if (!this._isRestoreActive(pane, gen)) return;
@@ -2354,9 +2726,15 @@
                 if (!this._isRestoreActive(pane, gen)) return;
             }
 
-            // Tier 3: Last-resort hard link to /channels/<guild|@me>/<channel>/<msgId> with sessionStorage state handoff
+            // Tier 3: Last-resort hard link to /channels/<guild|@me>/<channel>/<msgId> with sessionStorage handoff
+            // Never reload a background tab — defer restoration to visibilitychange instead.
             if ((!isMessageLi(recovered) || !recovered.isConnected) && pane === 'chat' && this._isRestoreActive(pane, gen))
             {
+                if (document.hidden)
+                {
+                    this.pendingVisibilityRestore.add(pane);
+                    return;
+                }
                 if (this._triggerHardLinkJump(channelId, parsed.messageId, targetId))
                 {
                     return;
@@ -2365,10 +2743,21 @@
 
             if (!isMessageLi(recovered) || !recovered.isConnected)
             {
-                const liveScroller = this._resolvePaneScroller(pane);
-                if (this._isRestoreActive(pane, gen) && (pane === 'chat' || (liveScroller && liveScroller.isConnected)))
+                if (!this._isRestoreActive(pane, gen)) return;
+                if (document.hidden)
                 {
-                    showToast("Couldn't return to paused message — scroll closer or re-queue", 2600);
+                    this.pendingVisibilityRestore.add(pane);
+                    return;
+                }
+                const liveScroller = this._resolvePaneScroller(pane);
+                if (pane === 'chat')
+                {
+                    this.pause({ fromSync: true });
+                    showToast("Couldn't return to paused message — scroll closer or re-queue", 2800);
+                }
+                else if (liveScroller && liveScroller.isConnected && !this._isThreadScrollerShowingOtherChannel(liveScroller, channelId))
+                {
+                    showToast("Couldn't return split thread to paused message", 2400);
                 }
                 return;
             }
@@ -2379,7 +2768,7 @@
             const cfg = this._getPaneState(pane);
             cfg.setElement(recovered, scroller);
             const delta = this._alignToMessage(scroller, recovered, { preferInstant: true });
-            if (delta === null && document.hidden)
+            if (document.hidden || delta === null)
             {
                 this.pendingVisibilityRestore.add(pane);
             }
@@ -2390,7 +2779,7 @@
             await sleepAsync(settleDelay);
             if (!this._isRestoreActive(pane, gen)) return;
 
-            if (this.lastManualScrollInputAt < settleStartedAt)
+            if ((this.lastManualScrollInputAt[pane] || 0) < settleStartedAt)
             {
                 const freshEl = findMessageInChatList(recovered.id, scroller) || (recovered.isConnected ? recovered : null);
                 const freshScroller = freshEl ? (findScrollerForElement(freshEl) || this._resolvePaneScroller(pane)) : scroller;
@@ -2405,6 +2794,13 @@
             {
                 this.restoringPanes.delete(pane);
                 this._flushElapsed();
+                if (this.chatTimeCurrent && this.chatTimeCurrent.getTime() >= Date.now())
+                {
+                    log("Replay reached current time");
+                    showToast("Chat replay reached live messages");
+                    this.stopReplays();
+                    return;
+                }
                 if (pane === 'chat')
                 {
                     this.chatUpdateRoutine();
@@ -2419,6 +2815,7 @@
                     if (afterCfg.id)
                     {
                         this._settleAlignmentOnce(pane, gen, afterCfg.id, 200);
+                        this._settleAlignmentOnce(pane, gen, afterCfg.id, 700);
                     }
                 }
             }
@@ -2456,6 +2853,7 @@
             if (inThread)
             {
                 this.pendingHardJump = null;
+                this._clearPendingHardJumpStorage();
                 this._cancelPaneRestore('thread');
                 const hasMainActive = Boolean(this.currentChatId && this.state !== 'idle');
                 this.threadScroller = scroller || this.threadScroller;
@@ -2489,7 +2887,11 @@
             else
             {
                 this.pendingHardJump = null;
-                this._cancelPaneRestore('chat');
+                this._clearPendingHardJumpStorage();
+                this._cancelAllRestores();
+                this.currentThreadElement = null;
+                this.currentThreadId = null;
+                this.currentThreadChannelId = null;
                 this.chatScroller = scroller || this.chatScroller;
                 this.currentChatElement = element;
                 this.currentChatId = element.id;
@@ -2547,10 +2949,10 @@
                     if (!threadScroller) throw "Thread split scrolling pane not found";
                 }
 
-                // Clear stale thread replay if starting main-only
+                // Always cancel any stale thread restore before starting a new replay
+                this._cancelPaneRestore('thread');
                 if (!threadLink)
                 {
-                    this._cancelPaneRestore('thread');
                     this.currentThreadElement = null;
                     this.currentThreadId = null;
                     this.currentThreadChannelId = null;
@@ -2561,6 +2963,7 @@
 
                 if (threadEl)
                 {
+                    this._cancelPaneRestore('thread');
                     this.threadScroller = threadScroller;
                     this.currentThreadElement = threadEl;
                     this.currentThreadId = threadEl.id;
@@ -2600,6 +3003,7 @@
             this._flushElapsed();
             this._stopTimers();
             this.pendingHardJump = null;
+            this._clearPendingHardJumpStorage();
             this._cancelAllRestores();
             this.lastTickPerfMs = null;
             this.state = 'paused';
@@ -2624,6 +3028,12 @@
             }
             if (this.chatTimeStart === null)
             {
+                return false;
+            }
+            // Refuse to unpause synced peers or corrupt queued state while user is viewing another channel
+            if (this.currentChatChannelId && !this._isOnChannelRoute(this.currentChatChannelId))
+            {
+                showToast("Switch back to the replay channel to resume", 2400);
                 return false;
             }
             const wasQueued = this.state === 'queued';
@@ -2662,9 +3072,14 @@
             {
                 return this.resume();
             }
+            if (this.pendingHardJump)
+            {
+                showToast("Returning to paused message...", 1800);
+                return false;
+            }
             if (this.lastStartedChatId)
             {
-                const el = document.getElementById(this.lastStartedChatId);
+                const el = findMessageInChatList(this.lastStartedChatId);
                 if (isMessageLi(el))
                 {
                     return Boolean(this.queueStartFromElement(el));
@@ -2682,6 +3097,7 @@
             }
             this._stopTimers();
             this.pendingHardJump = null;
+            this._clearPendingHardJumpStorage();
             this._cancelAllRestores();
             this._clearQueuedHighlight();
             this.state = 'idle';
@@ -2707,6 +3123,7 @@
             {
                 this._flushElapsed();
             }
+            this._speedChangedByUser = true;
             this.replaySpeed = parsed;
             saveSetting('replaySpeed', parsed);
             log("Replay speed set to", parsed);
@@ -2749,7 +3166,7 @@
             }
         }
 
-        _reanchorInChannel(channelId, targetId = null, scroller = null)
+        _reanchorInChannel(channelId, targetId = null, scroller = null, { allowClockWindow = false } = {})
         {
             if (!channelId) return null;
             const candidates = getChannelMessagesInScroller(channelId, scroller);
@@ -2772,26 +3189,29 @@
                 const firstSnowflake = parsedCandidates[0].snowflake;
                 const lastSnowflake = parsedCandidates[parsedCandidates.length - 1].snowflake;
 
-                // Only re-anchor when the target's position lies within the currently rendered window.
-                // Never overwrite the target with a message from a far-away scroll window.
-                if (parsedTarget.snowflake < firstSnowflake || parsedTarget.snowflake > lastSnowflake)
+                // Only re-anchor by snowflake when target lies inside the currently rendered window.
+                if (parsedTarget.snowflake >= firstSnowflake && parsedTarget.snowflake <= lastSnowflake)
+                {
+                    let best = null;
+                    for (const item of parsedCandidates)
+                    {
+                        if (item.snowflake <= parsedTarget.snowflake)
+                        {
+                            best = item.li;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    return best || parsedCandidates[0].li;
+                }
+
+                // During restore we strictly require the paused message's window; never overwrite with another window.
+                if (!allowClockWindow)
                 {
                     return null;
                 }
-
-                let best = null;
-                for (const item of parsedCandidates)
-                {
-                    if (item.snowflake <= parsedTarget.snowflake)
-                    {
-                        best = item.li;
-                    }
-                    else
-                    {
-                        break;
-                    }
-                }
-                return best || parsedCandidates[0].li;
             }
 
             if (!this.chatTimeCurrent) return null;
@@ -2828,7 +3248,7 @@
             }
             if (channelId)
             {
-                const recovered = this._reanchorInChannel(channelId, id, scroller);
+                const recovered = this._reanchorInChannel(channelId, id, scroller, { allowClockWindow: true });
                 if (isMessageLi(recovered))
                 {
                     warn("Re-anchored detached message element to", recovered.id);
@@ -2853,7 +3273,17 @@
                 {
                     this.pause({ fromSync: true });
                     showToast("Chat replay paused (switched channel)", 2400);
+                    return;
                 }
+                if (document.hidden)
+                {
+                    this.pendingVisibilityRestore.add('chat');
+                    return;
+                }
+                // Message was unloaded mid-playback (e.g. user clicked "Jump to Present" while playing);
+                // pause cleanly keeping currentChatId intact so pressing Play jumps straight back.
+                this.pause({ fromSync: true });
+                showToast("Chat replay paused (scrolled out of view — press Play to return)", 2600);
                 return;
             }
             this.currentChatElement = current;
@@ -3437,7 +3867,7 @@
             if (!this.popoverEl) return;
             const r = this.replayer;
             const s = r.sync;
-            const canRequeue = r.state === 'idle' && Boolean(r.lastStartedChatId && document.getElementById(r.lastStartedChatId));
+            const canRequeue = r.state === 'idle' && Boolean(r.lastStartedChatId && findMessageInChatList(r.lastStartedChatId));
 
             const renderKey = JSON.stringify([
                 r.state,
@@ -3594,7 +4024,7 @@
 
             const msgElement = (this.lastContextMessage.element && this.lastContextMessage.element.isConnected)
                 ? this.lastContextMessage.element
-                : document.getElementById(this.lastContextMessage.id);
+                : findMessageInChatList(this.lastContextMessage.id);
 
             if (!isMessageLi(msgElement)) return;
 
@@ -3637,7 +4067,7 @@
                 e.stopPropagation();
                 const startImmediately = Boolean(e.shiftKey);
                 this._closeDiscordMenu(menu);
-                const targetEl = msgElement.isConnected ? msgElement : document.getElementById(msgElement.id);
+                const targetEl = msgElement.isConnected ? msgElement : findMessageInChatList(msgElement.id);
                 if (isMessageLi(targetEl))
                 {
                     if (startImmediately)
